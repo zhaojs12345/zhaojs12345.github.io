@@ -196,82 +196,20 @@ ncu 的 AI 用 `dram__bytes.sum` 作分母（真实到显存的流量，已经�
 
 ---
 
-## 三、安装、权限与环境
+## 三、安装
 
 ### 3.1 获取
 
 - 随 CUDA Toolkit 安装，可执行文件在 `$CUDA_HOME/bin/ncu`（或 `/opt/nvidia/nsight-compute/<版本>/ncu`）。
-- 也可从 NVIDIA 官网单独下载，**不需要**和 CUDA Toolkit 版本一致。
+- 也可从 NVIDIA 官网单独下载，**不需要**和 CUDA Toolkit 版本一致：[Nsight Compute 获取与上手指引](https://developer.nvidia.com/tools-overview/nsight-compute/get-started)（各平台安装包入口、host/target 说明都在这里；下载需免费的 NVIDIA Developer 账号）。
 - 版本规则：ncu 必须**不低于**首次支持目标架构的版本。老版本 ncu 遇到新卡会直接报不支持该 chip。遇到 `ERR_NVGPUCTRPERM` 之外的"不支持"类报错，先查版本。
 - 验证：`ncu --version`，`ncu --list-chips` 看支持哪些芯片。
 
-### 3.2 权限：ERR_NVGPUCTRPERM
+安装完成后启动 `ncu-ui`，出现 Welcome 页即表示 host 端就绪：
 
-最常见的拦路错误：
+![NVIDIA Nsight Compute 2026.4.1.0 的 Welcome 页面:左侧 Start 区有 Start Activity、Open File、New Project、Load Project 四个入口,右侧 Explore 区展示 What's New(CUDA Graph Viewer),顶部工具栏含 Start Activity、Profile Kernel、Baselines 等按钮,右侧边栏为 Metric Details / Launch Details / CUDA Graph Viewer 面板](/assets/chips/ncu-ui-welcome.png)
 
-```
-==ERROR== ERR_NVGPUCTRPERM: The user running <tool> does not have
-permission to access NVIDIA GPU Performance Counters on the target device.
-```
-
-原因不是 ncu 装错了，而是 NVIDIA 在 2018 年 GPU 侧信道攻击公开后（驱动 Linux 418.43+ / Windows 419.17+）默认限制了非特权用户读取性能计数器。
-
-**Linux 永久放开（需要 root 和重启）**：
-
-```bash
-# 1. 写入内核模块参数
-echo 'options nvidia NVreg_RestrictProfilingToAdminUsers=0' | \
-  sudo tee /etc/modprobe.d/nvidia-profiling.conf
-
-# 2. 重建 initramfs（视发行版）
-sudo update-initramfs -u -k all          # Debian / Ubuntu
-sudo dracut --regenerate-all -f          # RHEL / CentOS / Rocky
-
-# 3. 重启后验证（RmProfilingAdminOnly 应为 0）
-grep RmProfilingAdminOnly /proc/driver/nvidia/params
-```
-
-**不想重启的临时办法**（会断开所有正在用卡的进程，生产机慎用）：
-
-```bash
-sudo systemctl isolate multi-user
-sudo modprobe -rf nvidia_uvm nvidia_drm nvidia_modeset nvidia-vgpu-vfio nvidia
-sudo modprobe nvidia NVreg_RestrictProfilingToAdminUsers=0
-# 卸载失败时查谁在占用：
-sudo lsof /dev/nvidia*
-```
-
-**其他路径**：
-- 直接用 root 跑 `sudo ncu ...`——最省事，但注意报告文件的 owner 会变成 root。
-- 驱动 R610+ 引入了 `profiler-context` / `profiler-device` / `trace-device` 三个独立能力（device node 在 `/dev/nvidia-caps/`），可以用文件权限或 ACL 只放给特定用户或用户组，比全局开关更细。`NVreg_RestrictProfilingToAdminUsers` 这个老开关 NVIDIA 已声明未来会移除。
-
-### 3.3 容器里剖析
-
-两种办法：
-
-1. 在宿主机上按 3.2 放开权限（容器内继承）；
-2. 启动容器时加能力：
-
-```bash
-docker run --gpus all \
-  --cap-add=SYS_ADMIN \
-  --security-opt seccomp=unconfined \
-  -it <image>
-```
-
-`CAP_SYS_ADMIN` 一直有效；驱动 R565 起 `CAP_PERFMON` 也可以（权限更小，优先用它）。`--privileged` 能跑通但给得太多，不推荐。
-
-### 3.4 受限与不支持的场景
-
-| 场景 | 情况 |
-|---|---|
-| MIG 实例 | 计数器采集受限，部分 metric 不可用；需在完整 GPU 上剖析 |
-| MPS | 需显式用 `--mps client` / `--mps-primary-client` 等选项配合 |
-| vGPU / 云虚拟化实例 | 多数不开放性能计数器，直接拿不到数据 |
-| 与 nsys 同时跑 | 计数器资源冲突，会失败。两者分开跑 |
-| 多卡 | 默认全卡可见，用 `--devices` 限定 |
-
----
+> 图：ncu-ui 启动后的 Welcome 页。标题下方的 `2026.4.1.0 (build ...)` 就是 **host 版本号**,它必须不低于生成报告的那个 ncu 版本,否则打不开报告。左侧 **Start Activity** 发起本地或远程采集,**Open File** 打开拷回来的 `.ncu-rep`;顶部 **Baselines** 是多份报告叠加对比的入口,**Profile Kernel** 在交互式剖析会话中用于单步到下一个 kernel。
 
 ## 四、基本用法
 
@@ -609,7 +547,7 @@ ncu -i after.ncu-rep  --page raw --csv > after.csv
 
 | 现象 | 原因 / 处理 |
 |---|---|
-| `ERR_NVGPUCTRPERM` | 权限未放开，见 3.2 |
+| `ERR_NVGPUCTRPERM` | 性能计数器权限未放开。Linux 下写入 `/etc/modprobe.d/` 的 `options nvidia NVreg_RestrictProfilingToAdminUsers=0` 后重建 initramfs 并重启,或直接 `sudo` 跑;详见文末官方说明 |
 | 报告里 kernel 为 0 | 过滤条件没匹配上。去掉 `-k` 先跑一次看真实 kernel 名；注意 C++ mangled 名 |
 | 采集卡住跑不完 | 没加过滤，`--set full` 对成千上万次启动做 replay。加 `-k`、`-s`、`-c`、`--kill yes` |
 | ncu 报的时间比实测慢很多 | 正常。剖析有保存/恢复显存、串行化的开销，`Duration` 只用于同条件比较 |
@@ -619,7 +557,7 @@ ncu -i after.ncu-rep  --page raw --csv > after.csv
 | Source 页只有 SASS 没有源码行 | 编译时漏了 `-lineinfo`；或源码路径找不到，用 `--source-folders` |
 | 和 nsys 同时跑报错 | 计数器被占用。分开跑 |
 | 子进程没被采到 | 确认 `--target-processes all`（默认是 all，但被 config 覆盖时要显式写） |
-| 容器内失败 | 加 `--cap-add=SYS_ADMIN`（R565+ 可用 `CAP_PERFMON`），见 3.3 |
+| 容器内失败 | 启动容器时加 `--cap-add=SYS_ADMIN`（驱动 R565+ 可改用权限更小的 `CAP_PERFMON`）,或在宿主机上放开计数器权限 |
 | 不支持该 chip | ncu 版本太老，升级到支持该架构的版本 |
 | 虚拟机/vGPU 里拿不到数据 | 多数虚拟化环境不开放性能计数器，换裸金属 |
 | 报告巨大 | `--import-source yes` 会嵌源码，`--set full` 带全部 metric。日常用轻量 section |
