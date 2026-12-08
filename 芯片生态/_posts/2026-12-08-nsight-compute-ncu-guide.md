@@ -211,6 +211,24 @@ ncu 的 AI 用 `dram__bytes.sum` 作分母（真实到显存的流量，已经�
 
 > 图：ncu-ui 启动后的 Welcome 页。标题下方的 `2026.4.1.0 (build ...)` 就是 **host 版本号**,它必须不低于生成报告的那个 ncu 版本,否则打不开报告。左侧 **Start Activity** 发起本地或远程采集,**Open File** 打开拷回来的 `.ncu-rep`;顶部 **Baselines** 是多份报告叠加对比的入口,**Profile Kernel** 在交互式剖析会话中用于单步到下一个 kernel。
 
+target 侧（真正跑 kernel 的 NVIDIA 机器）装好后，用 `ncu --version` 验证：
+
+```console
+root@h800-node:~# ncu --version
+NVIDIA (R) Nsight Compute Command Line Profiler
+Copyright (c) 2018-2025 NVIDIA Corporation
+Version 2025.2.0.0 (build 35613519) (public-release)
+```
+
+这台 H800 节点上的 target 版本是 2025.2.0.0，而前面 Mac 上的 host 是 2026.4.1.0——**host 比 target 新，方向是对的**。新版 host 能打开旧版 ncu 生成的报告，反过来会报无法识别的报告格式。所以多台机器 CUDA 版本不一致时，host 装最新的那个即可覆盖全部。
+
+再配合 `ncu --list-chips` 确认当前 ncu 认得这张卡（H800 对应 `gh100` / sm_90）：
+
+```bash
+ncu --list-chips          # 列出支持的芯片
+nvidia-smi -L             # 对照实际卡型
+```
+
 ## 四、基本用法
 
 ### 4.1 最小命令
