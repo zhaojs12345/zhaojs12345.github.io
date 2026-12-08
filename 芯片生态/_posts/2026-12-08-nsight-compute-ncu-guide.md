@@ -5,7 +5,7 @@ date: 2026-12-08 10:00:00 +0800
 excerpt: "从背景讲到落地:为什么 nvidia-smi 和框架计时不够用、ncu 读的硬件计数器从哪来、kernel replay 与锁时钟为什么让 Duration 不等于真实耗时,再到 kernel 过滤、set/section/metrics 分级采集、源码级 stall 归因,以及从 Speed Of Light 出发的完整判读路径与常见坑。"
 ---
 
-> 适用版本：CUDA 11.0 及以后随 Toolkit 分发的 Nsight Compute（2020.1+）。各版本选项略有差异，命中不确定时以 `ncu --help` 和 `ncu --list-sets` 的实际输出为准。
+> 适用版本：CUDA 11.0 及以后随 Toolkit 分发的 Nsight Compute（2020.1+）。实际以 `ncu --help` 和 `ncu --list-sets` 的实际输出为准。
 
 ---
 
@@ -13,7 +13,7 @@ excerpt: "从背景讲到落地:为什么 nvidia-smi 和框架计时不够用、
 
 ### 1.1 为什么需要 ncu
 
-拿到一个慢的 GPU 程序，能直接观察到的信息非常有限：
+对于一个GPU程序，能直接观察到的信息非常有限：
 
 - `nvidia-smi` 只给出卡级别的利用率、功耗、显存占用。它的 "GPU-Util" 是**采样窗口内有 kernel 在跑的时间占比**，不是算力利用率——一个只用了 3% 算力的 kernel 占满时间轴，这个数字照样是 100%。
 - 框架侧的计时（`torch.cuda.Event`、`time.perf_counter` 加同步）只能告诉你某段代码耗时多少，不解释为什么。
