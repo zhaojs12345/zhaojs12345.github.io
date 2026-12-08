@@ -35,8 +35,6 @@ excerpt: "从背景讲到落地:为什么 nvidia-smi 和框架计时不够用、
 
 ### 1.3 ncu 与 nsys 的分工
 
-> 两者的字段级对照与 nsys 侧的输出说明,见[CUDA 完整生态详解]({% post_url 2026-11-12-cuda-ecosystem-deep-dive %})的「Nsight 性能分析工具」一节,本文专注把 ncu 讲透。
-
 | 维度 | nsys (Nsight Systems) | ncu (Nsight Compute) |
 |---|---|---|
 | 粒度 | 整个应用的时间线 | 单个 kernel 内部 |
