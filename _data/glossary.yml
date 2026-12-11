@@ -1,0 +1,11 @@
+# 名词解释词条。正文用法:{% include tip.html id="ptx" %}
+# desc 支持的内联标签:<strong> <em> <code> <br> 以及分段用的 <span class="tip-p">
+# 注意:不要用 <p>/<div>/<ul> 等块级标签,它们会被 HTML 解析器从 <span> 里提出去,破坏卡片结构。
+
+ptx:
+  term: PTX
+  desc: >-
+    <strong>PTX</strong>(Parallel Thread Execution)是 NVIDIA GPU 的虚拟指令集,由
+    <code>nvcc</code>、NVRTC 或 Triton 等编译器生成,不绑定具体 GPU 架构。<span
+    class="tip-p">运行时再由 <code>ptxas</code> 或驱动的 JIT 把 PTX 编译成真实硬件指令
+    SASS,所以同一份 PTX 能在更新的架构上继续运行,而 SASS 与具体 SM 版本绑定。</span>

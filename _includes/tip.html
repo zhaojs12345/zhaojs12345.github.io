@@ -1,0 +1,8 @@
+{%- assign g = site.data.glossary[include.id] -%}
+{%- assign term = include.term | default: g.term | default: include.id -%}
+{%- assign desc = include.desc | default: g.desc -%}
+{%- if desc -%}
+<span class="tip{% if include.right %} tip-right{% endif %}" tabindex="0">{{ term }}<span class="tip-body">{{ desc }}</span></span>
+{%- else -%}
+{{ term }}
+{%- endif -%}
