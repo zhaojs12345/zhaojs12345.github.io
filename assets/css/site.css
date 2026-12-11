@@ -602,8 +602,7 @@ footer {
   border-radius: 4px;
   background: var(--bg2);
 }
-.tip > .tip-body p { margin: 0 0 6px; }
-.tip > .tip-body p:last-child { margin: 0; }
+.tip > .tip-body .tip-p { display: block; margin-top: 6px; }
 
 /* 靠右的术语:加 tip-right 让卡片右对齐,避免溢出屏幕 */
 .tip.tip-right > .tip-body { left: auto; right: 0; }
