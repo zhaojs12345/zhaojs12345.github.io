@@ -556,3 +556,65 @@ footer {
 @media (prefers-reduced-motion: reduce) {
   *, *::before, *::after { transition-duration: .001ms !important; }
 }
+
+/* ── 名词解释:悬浮卡片 ── */
+/* 用法:<span class="tip" tabindex="0">术语<span class="tip-body">解释</span></span> */
+.tip {
+  position: relative;
+  border-bottom: 1px dotted var(--fg3);
+  cursor: help;
+}
+
+.tip > .tip-body {
+  position: absolute;
+  left: 0;
+  top: calc(100% + 8px);
+  z-index: 50;
+  width: max-content;
+  max-width: min(320px, 78vw);
+  padding: 10px 12px;
+  white-space: normal;
+  font-family: var(--sans);
+  font-size: 13px;
+  line-height: 1.7;
+  text-align: left;
+  color: var(--fg2);
+  background: var(--bg);
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  box-shadow: 0 6px 24px rgba(0, 0, 0, .12);
+  opacity: 0;
+  visibility: hidden;
+  transform: translateY(-4px);
+  transition: opacity .15s ease, transform .15s ease, visibility .15s;
+}
+
+.tip:hover > .tip-body,
+.tip:focus > .tip-body,
+.tip:focus-within > .tip-body { opacity: 1; visibility: visible; transform: translateY(0); }
+
+.tip > .tip-body strong { color: var(--fg); }
+.tip > .tip-body code {
+  font-family: var(--mono);
+  font-size: 12px;
+  padding: 1px 4px;
+  border: 1px solid var(--border);
+  border-radius: 4px;
+  background: var(--bg2);
+}
+.tip > .tip-body p { margin: 0 0 6px; }
+.tip > .tip-body p:last-child { margin: 0; }
+
+/* 靠右的术语:加 tip-right 让卡片右对齐,避免溢出屏幕 */
+.tip.tip-right > .tip-body { left: auto; right: 0; }
+
+/* 导图(带悬浮解释的 pre 块):关闭溢出裁剪,否则卡片会被 pre 截断 */
+.post-content pre.eco-map {
+  overflow: visible;
+  line-height: 2;
+}
+.post-content pre.eco-map .tip { border-bottom-style: dotted; }
+
+@media (max-width: 600px) {
+  .post-content pre.eco-map { font-size: 11px; }
+}

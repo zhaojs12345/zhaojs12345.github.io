@@ -16,9 +16,9 @@ NVIDIA 的 CUDA 生态是当前 AI 训练与推理的事实基准,几乎所有�
 
 ## 生态总览导图
 
-```
+<pre class="eco-map">
 CUDA 生态
-├── 底层基础     Driver API → PTX/SASS → NVVM IR
+├── 底层基础     Driver API → <span class="tip" tabindex="0">PTX<span class="tip-body"><strong>PTX</strong>(Parallel Thread Execution)是 NVIDIA GPU 的虚拟指令集,由 <code>nvcc</code>、NVRTC 或 Triton 等编译器生成,不绑定具体 GPU 架构。<p>运行时再由 <code>ptxas</code> 或驱动的 JIT 把 PTX 编译成真实硬件指令 SASS,所以同一份 PTX 能在更新的架构上继续运行,而 SASS 与具体 SM 版本绑定。</p></span></span>/SASS → NVVM IR
 ├── 编译工具     nvcc / NVRTC / ptxas / Nsight / Sanitizer
 ├── 内存管理     Streams/Events/Graphs/VMM/GPUDirect
 ├── 数学库       cuBLAS(Lt) / cuDNN / cuFFT / cuSPARSE / cuSolver / cuTENSOR
@@ -30,7 +30,7 @@ CUDA 生态
 ├── 语言绑定     PyCUDA / Numba / CuPy / Triton DSL
 ├── 数据科学     RAPIDS (cuDF/cuML/cuGraph/RAFT)
 └── 部署         NGC / Container Toolkit / Triton Server
-```
+</pre>
 
 这个生态的核心设计哲学是**分层**:底层硬件特性通过 Driver/Runtime 暴露,数学库在其上提供高性能原语,框架再在数学库之上构建算子,最终用户通过 PyTorch/JAX 等高层 API 使用。每层都可以单独"打穿"——需要极致性能时可从 PyTorch 一路下探到 CUTLASS 甚至手写 SASS。下文即按这张导图自底向上逐层展开。
 
