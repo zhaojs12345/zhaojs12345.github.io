@@ -32,19 +32,33 @@ CUDA 生态
 └── 部署         {% include tip.html id="ngc" %} / {% include tip.html id="container-toolkit" %} / {% include tip.html id="triton-server" %}
 </pre>
 
-这个生态的核心设计哲学是**分层**:底层硬件特性通过 Driver/Runtime 暴露,数学库在其上提供高性能原语,框架再在数学库之上构建算子,最终用户通过 PyTorch/JAX 等高层 API 使用。每层都可以单独"打穿"——需要极致性能时可从 PyTorch 一路下探到 CUTLASS 甚至手写 SASS。下文即按这张导图自底向上逐层展开。
+## 硬件架构发展历程
 
-## 硬件架构基础
+本文从支持tensor core 的Volta系列开始进行介绍芯片的发展历程
 
-整个软件栈最终都落到 GPU 硬件上,因此先把 NVIDIA 架构演进与近两代官方架构图放在最前面作为对照基准(国产芯片也几乎都以"对齐 CUDA 语义"为目标)。
+注: 表中 **SM 数写成"可用/物理"**: 如“SM 80/84”， 前者是用户实际会读出的数量，后者是整颗{% include tip.html id="die" %}上的数量（即实际物理数量），没有实际意义。 实际的使用上以前者为准 
 
-| 架构 | 代表产品 | 关键 CUDA 特性 |
-|------|---------|--------------|
-| Volta (sm_70) | V100 | Tensor Core 1.0(FP16)、Independent Thread Scheduling |
-| Turing (sm_75) | T4/RTX 20xx | INT8/INT4 Tensor Core、RT Core、TF32 |
-| Ampere (sm_80/86) | A100/RTX 30xx | TF32/BF16 Tensor Core、A100 结构化稀疏、MIG、NVLink 3.0 |
-| Hopper (sm_90) | H100/H800 | FP8 Tensor Core、TMA、wgmma、Thread Block Cluster、NVLink 4.0 |
-| Blackwell (sm_100) | B100/B200 | FP4 Tensor Core、第五代 NVLink、NVLink Switch System |
+| 架构 | 发布 | 代表产品 | 关键规格 |
+|------|------|---------|---------|
+| Volta (sm_70) | 2017.5 | V100 SXM2 | 支持 Tensor Core 1.0(FP16)、HBM2 16/32GB(900GB/s)、NVLink 2.0(300GB/s)、SM 80/84 |
+| Turing (sm_75) | 2018.9 | T4 | 支持 Tensor Core 2.0(FP16/INT8/INT4)、GDDR6 16GB(320GB/s)、无 NVLink、SM 40/48 |
+| Ampere (sm_80/86) | 2020.5 | A100 SXM | 支持 Tensor Core 3.0(TF32/BF16)、HBM2e 80GB(2039GB/s)、NVLink 3.0(600GB/s)、SM 108/128 |
+| Hopper (sm_90) | 2022.3 | H100 SXM | 支持 Tensor Core 4.0(FP8)、HBM3 80GB(3350GB/s)、NVLink 4.0(900GB/s)、SM 132/144 |
+| Blackwell (sm_100) | 2024.3 | B200 | 支持 Tensor Core 5.0(FP4/FP6)、HBM3e 192GB(8TB/s)、NVLink 5.0(1.8TB/s)、SM 148/160 |
+| Blackwell Ultra (sm_103) | 2025.3 | B300 | 支持 Tensor Core 5.0 + 第二代 Transformer Engine(NVFP4)、HBM3e 288GB(8TB/s)、NVLink 5.0(1.8TB/s)、SM 148/160 |
+
+规格均取各代**数据中心旗舰的 SXM 版本**,PCIe 版本会明显低一档——例如 H100 PCIe 是 HBM2e、2TB/s、SM 114/144。NVLink 带宽按官方口径算双向总和。Blackwell 两代的物理上限都是 160 个、实际启用 148 个,官方另有脚注说明"可用 SM 数与显存容量随 SKU 而异",所以同代不同整机方案也可能再低一档。
+
+注:**SM**(Streaming Multiprocessor,流式多处理器)是 GPU 的基本计算单元,相当于 CPU 的"核",但内部是一组执行单元的集合而非单个标量核心。一块 GPU 由几十到上百个 SM 组成——A100 有 108 个,H100 SXM 有 132 个,整卡算力基本就是"单 SM 能力 × SM 数量 × 频率"。
+
+单个 SM 内部主要包含:
+
+- **CUDA Core**:FP32/INT32 的标量运算单元,另有独立的 FP64 单元
+- **Tensor Core**:矩阵乘加单元,Volta 起引入,这也是表中"把矩阵乘加放进 SM"的含义
+- **寄存器文件**:A100 每 SM 256KB,是 kernel 里局部变量的实际落点
+- **Shared Memory / L1**:A100 每 SM 共 192KB,两者共享同一块物理 SRAM,可按比例配置
+- **Warp Scheduler**:A100 每 SM 4 个,负责在就绪的 warp 之间切换以掩盖访存延迟
+- **LSU / SFU**:访存单元与超越函数单元
 
 ### 官方架构图
 
@@ -52,7 +66,7 @@ CUDA 生态
 
 ![NVIDIA GH100 完整芯片框图:8 组 GPC、每 GPC 含多个 TPC/SM,中间 L2 Cache,两侧 HBM3 控制器,底部 NVLink](/assets/chips/nvidia-h100-full-gpu.png)
 
-> 图:GH100 完整芯片框图(满配 144 个 SM)。顶部 PCIe 5.0 主机接口 + GigaThread 引擎,8 个 GPC(图形处理簇)环绕中央 L2 Cache,两侧为 HBM3 显存控制器,底部 High-Speed Hub 接 18 条 NVLink。来源:NVIDIA 官方博客 [NVIDIA Hopper Architecture In-Depth](https://developer.nvidia.com/blog/nvidia-hopper-architecture-in-depth/)。
+> 图:GH100 完整芯片框图(满配 144 个 SM)。顶部 PCIe 5.0 主机接口 + GigaThread 引擎,8 个 {% include tip.html id="gpc" %}(每个含多个 {% include tip.html id="tpc" %} 与 SM)环绕中央 L2 Cache,两侧为 HBM3 显存控制器,底部 High-Speed Hub 接 18 条 NVLink。来源:NVIDIA 官方博客 [NVIDIA Hopper Architecture In-Depth](https://developer.nvidia.com/blog/nvidia-hopper-architecture-in-depth/)。
 
 ![NVIDIA H100 SM 内部架构:4 个处理块,每块含 Warp Scheduler、寄存器文件、INT32/FP32/FP64 单元与第四代 Tensor Core,底部 TMA + 256KB L1/Shared Memory](/assets/chips/nvidia-h100-sm.png)
 
