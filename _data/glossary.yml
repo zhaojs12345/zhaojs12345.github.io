@@ -241,3 +241,18 @@ container-toolkit:
   term: Container Toolkit
   desc: >-
     <strong>NVIDIA Container Toolkit</strong> 是让容器访问 GPU 的运行时组件,把驱动、设备节点与库注入容器。<span class="tip-p"><code>docker run --gpus</code> 就依赖它;容器里看不到 GPU 基本都是这一层没装好。</span>
+
+die:
+  term: die
+  desc: >-
+    <strong>die(裸片)</strong>是由硬件工艺在晶圆上制成、承载一颗芯片完整结构与功能的硅片。部分芯片开始使用双 die,如 B200/B300,两块 die 之间用 NV-HBI(封装内的 die 间通路,10TB/s)相连。当前市场所见的大多数芯片都是单 die。
+
+gpc:
+  term: GPC
+  desc: >-
+    <strong>GPC</strong>(Graphics Processing Cluster,图形处理簇)是 GPU 的顶层分区,一个 GPC 包含若干 TPC/SM。
+
+tpc:
+  term: TPC
+  desc: >-
+    <strong>TPC</strong>(Texture Processing Cluster,纹理处理簇)是 GPC 内的次级分区,通常含 2 个 SM。
