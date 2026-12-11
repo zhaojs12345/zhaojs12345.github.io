@@ -1,11 +1,243 @@
 # 名词解释词条。正文用法:{% include tip.html id="ptx" %}
-# desc 支持的内联标签:<strong> <em> <code> <br> 以及分段用的 <span class="tip-p">
-# 注意:不要用 <p>/<div>/<ul> 等块级标签,它们会被 HTML 解析器从 <span> 里提出去,破坏卡片结构。
+# desc 只能用内联标签:<strong> <em> <code> <br>,分段用 <span class="tip-p">。
+# 不要用 <p>/<div>/<ul> 等块级标签,它们会被 HTML 解析器从 <span> 里提出去,破坏卡片结构。
+
+driver-api:
+  term: Driver API
+  desc: >-
+    <strong>CUDA Driver API</strong>(<code>libcuda.so</code>)是内核驱动直接提供的底层接口,显式管理 Context、Module 与函数加载。<span class="tip-p">Runtime API 最终也落到它上面;需要自己加载 PTX 或 cubin 的 JIT 类框架(含 Triton)一般直接用它。</span>
 
 ptx:
   term: PTX
   desc: >-
-    <strong>PTX</strong>(Parallel Thread Execution)是 NVIDIA GPU 的虚拟指令集,由
-    <code>nvcc</code>、NVRTC 或 Triton 等编译器生成,不绑定具体 GPU 架构。<span
-    class="tip-p">运行时再由 <code>ptxas</code> 或驱动的 JIT 把 PTX 编译成真实硬件指令
-    SASS,所以同一份 PTX 能在更新的架构上继续运行,而 SASS 与具体 SM 版本绑定。</span>
+    <strong>PTX</strong>(Parallel Thread Execution)是 NVIDIA GPU 的虚拟指令集,由 <code>nvcc</code>、NVRTC 或 Triton 等编译器生成,不绑定具体 GPU 架构。<span class="tip-p">运行时再由 <code>ptxas</code> 或驱动的 JIT 编译成真实硬件指令 SASS,所以同一份 PTX 能在更新的架构上继续运行。</span>
+
+sass:
+  term: SASS
+  desc: >-
+    <strong>SASS</strong>(Streaming ASSembler)是 GPU 真正执行的原生机器指令,与具体 SM 架构版本绑定。<span class="tip-p">由 <code>ptxas</code> 从 PTX 编译而来;<code>cuobjdump -sass</code> 或 Nsight Compute 可反汇编查看,是分析指令级瓶颈的最终依据。</span>
+
+nvvm-ir:
+  term: NVVM IR
+  desc: >-
+    <strong>NVVM IR</strong> 是 NVIDIA 基于 LLVM IR 的中间表示,也是 <code>nvcc</code> 设备端前端的产物。<span class="tip-p">libNVVM 把它编译成 PTX;Numba、Julia 等走 LLVM 的工具链通常在这一层接入 CUDA。</span>
+
+nvcc:
+  term: nvcc
+  desc: >-
+    <strong>nvcc</strong> 是 CUDA 的编译器驱动。把 <code>.cu</code> 拆成主机代码(交给 gcc/clang)和设备代码(NVVM IR → PTX → SASS),再打包成 fatbinary。<span class="tip-p"><code>-arch</code> / <code>-gencode</code> 决定为哪些架构生成 SASS、为哪些只留 PTX。</span>
+
+nvrtc:
+  term: NVRTC
+  desc: >-
+    <strong>NVRTC</strong> 是运行时编译库,把 CUDA C++ 源码字符串在进程内编译成 PTX,不需要装 <code>nvcc</code> 也不落盘。<span class="tip-p">模板密集、按形状特化的库(如 CuPy)用它做动态 kernel 生成。</span>
+
+ptxas:
+  term: ptxas
+  desc: >-
+    <strong>ptxas</strong> 是 PTX 汇编器,把 PTX 编译成目标架构的 SASS。<span class="tip-p">寄存器分配与指令调度在这一步决定,<code>-maxrregcount</code>、<code>-O</code> 等选项会直接改变 occupancy 和性能。</span>
+
+nsight:
+  term: Nsight
+  desc: >-
+    <strong>Nsight</strong> 是 NVIDIA 的性能分析工具族。Nsight Systems 看整条时间线(CPU/GPU/通信是否重叠),Nsight Compute 看单个 kernel 的指令与访存细节。<span class="tip-p">先用 Systems 定位哪一段慢,再用 Compute 钻进具体 kernel。</span>
+
+sanitizer:
+  term: Sanitizer
+  desc: >-
+    <strong>compute-sanitizer</strong> 是 CUDA 的动态检查工具,取代了旧的 cuda-memcheck。<span class="tip-p"><code>memcheck</code> 查越界与非法访问,<code>racecheck</code> 查 shared memory 竞争,<code>initcheck</code> 查未初始化读,<code>synccheck</code> 查同步原语误用。</span>
+
+streams:
+  term: Streams
+  desc: >-
+    <strong>CUDA Stream</strong> 是设备上的有序执行队列,同一流内按序执行,不同流之间可以并发。<span class="tip-p">这是让计算与拷贝重叠的基本手段;默认流带有隐式同步语义,高性能代码一般显式用非默认流。</span>
+
+events:
+  term: Events
+  desc: >-
+    <strong>CUDA Event</strong> 是插在流中的时间戳与同步点。<span class="tip-p">用于精确计时(elapsed time),以及表达跨流依赖——比设备级同步的粒度细得多。</span>
+
+graphs:
+  term: Graphs
+  desc: >-
+    <strong>CUDA Graph</strong> 把一串 kernel、拷贝及其依赖关系预先录制成图,之后一次提交整图执行。<span class="tip-p">能大幅削掉大量小 kernel 的 CPU 启动开销,LLM 解码阶段几乎必用。</span>
+
+vmm:
+  term: VMM
+  desc: >-
+    <strong>虚拟内存管理 API</strong>(<code>cuMemCreate</code> / <code>cuMemMap</code> 等)把物理显存分配与虚拟地址映射解耦。<span class="tip-p">可以实现不搬数据就扩容的显存池,PyTorch 的 expandable segments 就基于它。</span>
+
+gpudirect:
+  term: GPUDirect
+  desc: >-
+    <strong>GPUDirect</strong> 是一组让第三方设备直接访问显存的技术,数据不经主机内存中转。<span class="tip-p">含 GPUDirect RDMA(网卡直通)与 GPUDirect Storage(NVMe 直读),降低延迟也降低 CPU 占用。</span>
+
+cublas:
+  term: cuBLAS(Lt)
+  desc: >-
+    <strong>cuBLAS</strong> 是 CUDA 的 BLAS 实现,负责 GEMM 等稠密线性代数。<span class="tip-p"><strong>cuBLASLt</strong> 是它的轻量扩展接口,暴露 epilogue 融合、数据布局与算法选择,混合精度和量化 GEMM 一般走 Lt。</span>
+
+cudnn:
+  term: cuDNN
+  desc: >-
+    <strong>cuDNN</strong> 是深度学习原语库,提供卷积、池化、归一化、RNN、注意力等算子的高性能实现与自动算法选择。<span class="tip-p">PyTorch 的卷积默认就落到它上面。</span>
+
+cufft:
+  term: cuFFT
+  desc: >-
+    <strong>cuFFT</strong> 是快速傅里叶变换库,支持 1D/2D/3D、批量与多 GPU。<span class="tip-p">信号处理、科学计算以及部分语音模型的频域变换用它。</span>
+
+cusparse:
+  term: cuSPARSE
+  desc: >-
+    <strong>cuSPARSE</strong> 是稀疏线性代数库,覆盖 CSR/CSC/COO/Blocked-ELL 等格式的 SpMV、SpMM 与格式转换。<span class="tip-p">图计算和稀疏化推理的基础组件。</span>
+
+cusolver:
+  term: cuSolver
+  desc: >-
+    <strong>cuSOLVER</strong> 提供稠密与稀疏的求解器:LU、QR、Cholesky、SVD、特征值分解等。<span class="tip-p">建立在 cuBLAS 与 cuSPARSE 之上,属于更高一层的数值计算封装。</span>
+
+cutensor:
+  term: cuTENSOR
+  desc: >-
+    <strong>cuTENSOR</strong> 是张量运算库,面向任意维度的张量收缩、逐元素运算与归约。<span class="tip-p">接口接近爱因斯坦求和式,量子模拟与高维张量网络常用。</span>
+
+thrust:
+  term: Thrust
+  desc: >-
+    <strong>Thrust</strong> 是类 STL 的 C++ 并行算法库,提供 sort、reduce、scan、transform 等高层原语和 <code>device_vector</code> 容器。<span class="tip-p">写法简洁,适合快速实现数据并行逻辑,不追求极致调优时首选。</span>
+
+cub:
+  term: CUB
+  desc: >-
+    <strong>CUB</strong> 比 Thrust 更底层,提供 warp / block / device 三个层级的归约、扫描、排序构件。<span class="tip-p">Thrust 的 device 实现就建立在它之上;需要手工控制分块与同步时直接用它。</span>
+
+cutlass:
+  term: CUTLASS
+  desc: >-
+    <strong>CUTLASS</strong> 是 CUDA 的 GEMM/卷积模板库,把 Tensor Core 的分块、流水与 epilogue 融合暴露成可组合的 C++ 模板。<span class="tip-p">想接近手写 SASS 的性能又要保持可维护时用它,FlashAttention 等实现大量基于它。</span>
+
+cute:
+  term: CuTe
+  desc: >-
+    <strong>CuTe</strong> 是 CUTLASS 3.x 引入的张量布局抽象层,用 Layout/Tensor 代数统一描述分块、swizzle 与线程映射。<span class="tip-p">复杂的数据搬运和 Tensor Core 排布因此能用声明式写法表达,而不是堆索引计算。</span>
+
+tensorrt:
+  term: TensorRT
+  desc: >-
+    <strong>TensorRT</strong> 是推理优化器与运行时。做图优化、算子融合、精度校准(FP16/INT8/FP8)和 kernel 自动选择。<span class="tip-p">产物是针对具体 GPU 型号编译的 engine,换卡通常要重新构建。</span>
+
+tensorrt-llm:
+  term: TensorRT-LLM
+  desc: >-
+    <strong>TensorRT-LLM</strong> 是面向大语言模型的 TensorRT 扩展。<span class="tip-p">内置 paged KV cache、in-flight batching、张量/流水并行与多种量化方案,覆盖单卡到多机的 LLM 推理部署。</span>
+
+transformer-engine:
+  term: TransformerEngine
+  desc: >-
+    <strong>TransformerEngine</strong> 是面向 Transformer 的混合精度训练/推理库。<span class="tip-p">核心是 FP8 的自动缩放(delayed scaling)与融合的 LayerNorm/注意力/GEMM,Hopper 之后的 FP8 训练主要靠它。</span>
+
+triton-server:
+  term: Triton Server
+  desc: >-
+    <strong>Triton Inference Server</strong> 是 NVIDIA 的模型服务框架,支持多后端(TensorRT/ONNX/PyTorch/Python)、动态批处理、并发实例与版本管理。<span class="tip-p">注意它和写 kernel 的 Triton DSL 同名但完全是两回事。</span>
+
+nccl:
+  term: NCCL
+  desc: >-
+    <strong>NCCL</strong> 是多 GPU / 多机的集合通信库,提供 AllReduce、AllGather、ReduceScatter、Broadcast 等原语。<span class="tip-p">会自动探测 NVLink/PCIe/网络拓扑来选路,是数据并行训练的通信基座。</span>
+
+nvshmem:
+  term: NVSHMEM
+  desc: >-
+    <strong>NVSHMEM</strong> 把 PGAS 共享内存模型搬到 GPU 侧,允许 kernel 内部直接读写远端 GPU 的内存。<span class="tip-p">相比 NCCL 的集合通信,它做细粒度、设备发起的通信,适合通信与计算深度融合的场景。</span>
+
+nvlink:
+  term: NVLink
+  desc: >-
+    <strong>NVLink</strong> 是 NVIDIA 的 GPU 高速互联,带宽远高于 PCIe,配合 NVSwitch 可构成全互联域。<span class="tip-p">张量并行与专家并行的通信效率主要取决于它,没有 NVLink 的机型切分策略要另做取舍。</span>
+
+gpudirect-rdma:
+  term: GPUDirect RDMA
+  desc: >-
+    <strong>GPUDirect RDMA</strong> 让网卡直接读写显存,数据不经主机内存中转。<span class="tip-p">多机训练的跨节点通信依赖它来降低延迟与 CPU 开销。</span>
+
+amgx:
+  term: AmgX
+  desc: >-
+    <strong>AmgX</strong> 是代数多重网格求解器库,面向大规模稀疏线性系统的迭代求解。<span class="tip-p">CFD、油藏模拟等工业仿真场景用得较多。</span>
+
+cuquantum:
+  term: cuQuantum
+  desc: >-
+    <strong>cuQuantum</strong> 是量子计算模拟 SDK,含状态向量(cuStateVec)与张量网络(cuTensorNet)两条路径。<span class="tip-p">为 Qiskit、Cirq 等框架提供 GPU 后端。</span>
+
+cudss:
+  term: cuDSS
+  desc: >-
+    <strong>cuDSS</strong> 是 GPU 上的稀疏直接求解器,做稀疏矩阵的 LU/Cholesky 分解与回代。<span class="tip-p">与 cuSOLVER 偏迭代和稠密的路线互补。</span>
+
+nvpl:
+  term: NVPL
+  desc: >-
+    <strong>NVPL</strong>(NVIDIA Performance Libraries)是面向 Grace 等 Arm CPU 的数学库,含 BLAS/LAPACK/FFT/稀疏。<span class="tip-p">它是 CPU 侧的库,用于 CPU-GPU 协同中的主机端计算,别和 cuBLAS 混淆。</span>
+
+npp:
+  term: NPP
+  desc: >-
+    <strong>NPP</strong>(NVIDIA Performance Primitives)是图像与信号处理原语库,提供缩放、滤波、色彩空间转换、形态学等上千个函数。<span class="tip-p">常用于推理前后的预处理与后处理。</span>
+
+nvjpeg:
+  term: nvJPEG
+  desc: >-
+    <strong>nvJPEG</strong> 是 GPU 上的 JPEG 编解码库,支持批量硬件加速解码。<span class="tip-p">数据加载密集的视觉训练用它把解码从 CPU 卸载到 GPU,DALI 内部即调用它。</span>
+
+nvenc-nvdec:
+  term: NVENC/NVDEC
+  desc: >-
+    <strong>NVENC / NVDEC</strong> 是 GPU 上独立的视频编解码硬件单元及其接口(Video Codec SDK)。<span class="tip-p">编解码不占用 SM 算力,可与计算并行,视频分析流水线靠它吃进码流。</span>
+
+vpi:
+  term: VPI
+  desc: >-
+    <strong>VPI</strong>(Vision Programming Interface)是跨后端的视觉算法库,同一份代码可在 GPU/CPU/PVA/VIC 上执行。<span class="tip-p">主要面向 Jetson 上的嵌入式与机器人场景。</span>
+
+optix:
+  term: OptiX
+  desc: >-
+    <strong>OptiX</strong> 是光线追踪 SDK,暴露 RT Core 的加速结构构建与遍历。<span class="tip-p">除渲染外也被用来做碰撞检测、点云最近邻等几何查询。</span>
+
+pycuda:
+  term: PyCUDA
+  desc: >-
+    <strong>PyCUDA</strong> 是 Python 对 CUDA Driver API 的轻量绑定。<span class="tip-p">可以在 Python 里直接管理显存、编译并启动手写的 CUDA C kernel,适合实验与教学。</span>
+
+numba:
+  term: Numba
+  desc: >-
+    <strong>Numba</strong> 是 Python 的 JIT 编译器,<code>@cuda.jit</code> 能把 Python 函数编译成 GPU kernel(经 NVVM IR → PTX)。<span class="tip-p">不用写 C++ 就能表达自定义并行逻辑,但可调优的空间有限。</span>
+
+cupy:
+  term: CuPy
+  desc: >-
+    <strong>CuPy</strong> 是与 NumPy/SciPy API 兼容的 GPU 数组库,换掉 import 就能把数组运算搬到 GPU。<span class="tip-p">底层调 cuBLAS/cuDNN/cuFFT,也支持通过 NVRTC 写自定义 kernel。</span>
+
+triton-dsl:
+  term: Triton DSL
+  desc: >-
+    <strong>Triton</strong>(OpenAI)是用 Python 写 GPU kernel 的 DSL 与编译器,以 block 为粒度表达计算,向量化与访存调度交给编译器。<span class="tip-p">FlagGems 等算子库即基于它实现跨厂商的通用 kernel;和 Triton Inference Server 无关。</span>
+
+rapids:
+  term: RAPIDS
+  desc: >-
+    <strong>RAPIDS</strong> 是 GPU 数据科学套件:cuDF 对应 pandas,cuML 对应 scikit-learn,cuGraph 做图分析,RAFT 提供向量检索与通用原语。<span class="tip-p">接口尽量与 CPU 生态对齐,迁移成本主要在数据搬运而非改代码。</span>
+
+ngc:
+  term: NGC
+  desc: >-
+    <strong>NGC</strong>(NVIDIA GPU Cloud)是官方容器与模型仓库,提供 CUDA、cuDNN 与框架版本已对齐的镜像。<span class="tip-p">省掉自己拼版本矩阵的麻烦,也是复现官方性能数据的基准环境。</span>
+
+container-toolkit:
+  term: Container Toolkit
+  desc: >-
+    <strong>NVIDIA Container Toolkit</strong> 是让容器访问 GPU 的运行时组件,把驱动、设备节点与库注入容器。<span class="tip-p"><code>docker run --gpus</code> 就依赖它;容器里看不到 GPU 基本都是这一层没装好。</span>

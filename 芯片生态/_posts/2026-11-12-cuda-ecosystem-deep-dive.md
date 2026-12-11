@@ -18,18 +18,18 @@ NVIDIA 的 CUDA 生态是当前 AI 训练与推理的事实基准,几乎所有�
 
 <pre class="eco-map">
 CUDA 生态
-├── 底层基础     Driver API → {% include tip.html id="ptx" %}/SASS → NVVM IR
-├── 编译工具     nvcc / NVRTC / ptxas / Nsight / Sanitizer
-├── 内存管理     Streams/Events/Graphs/VMM/GPUDirect
-├── 数学库       cuBLAS(Lt) / cuDNN / cuFFT / cuSPARSE / cuSolver / cuTENSOR
-├── 模板库       Thrust / CUB / CUTLASS / CuTe
-├── AI 推理      TensorRT / TensorRT-LLM / TransformerEngine / Triton Server
-├── 多 GPU 通信  NCCL / NVSHMEM / NVLink / GPUDirect RDMA
-├── 科学计算     AmgX / cuQuantum / cuDSS / NVPL
-├── 视觉媒体     NPP / nvJPEG / NVENC/NVDEC / VPI / OptiX
-├── 语言绑定     PyCUDA / Numba / CuPy / Triton DSL
-├── 数据科学     RAPIDS (cuDF/cuML/cuGraph/RAFT)
-└── 部署         NGC / Container Toolkit / Triton Server
+├── 底层基础     {% include tip.html id="driver-api" %} → {% include tip.html id="ptx" %}/{% include tip.html id="sass" %} → {% include tip.html id="nvvm-ir" %}
+├── 编译工具     {% include tip.html id="nvcc" %} / {% include tip.html id="nvrtc" %} / {% include tip.html id="ptxas" %} / {% include tip.html id="nsight" %} / {% include tip.html id="sanitizer" right=true %}
+├── 内存管理     {% include tip.html id="streams" %}/{% include tip.html id="events" %}/{% include tip.html id="graphs" %}/{% include tip.html id="vmm" %}/{% include tip.html id="gpudirect" %}
+├── 数学库       {% include tip.html id="cublas" %} / {% include tip.html id="cudnn" %} / {% include tip.html id="cufft" %} / {% include tip.html id="cusparse" right=true %} / {% include tip.html id="cusolver" right=true %} / {% include tip.html id="cutensor" right=true %}
+├── 模板库       {% include tip.html id="thrust" %} / {% include tip.html id="cub" %} / {% include tip.html id="cutlass" %} / {% include tip.html id="cute" %}
+├── AI 推理      {% include tip.html id="tensorrt" %} / {% include tip.html id="tensorrt-llm" %} / {% include tip.html id="transformer-engine" %} / {% include tip.html id="triton-server" right=true %}
+├── 多 GPU 通信  {% include tip.html id="nccl" %} / {% include tip.html id="nvshmem" %} / {% include tip.html id="nvlink" %} / {% include tip.html id="gpudirect-rdma" %}
+├── 科学计算     {% include tip.html id="amgx" %} / {% include tip.html id="cuquantum" %} / {% include tip.html id="cudss" %} / {% include tip.html id="nvpl" right=true %}
+├── 视觉媒体     {% include tip.html id="npp" %} / {% include tip.html id="nvjpeg" %} / {% include tip.html id="nvenc-nvdec" %} / {% include tip.html id="vpi" right=true %} / {% include tip.html id="optix" right=true %}
+├── 语言绑定     {% include tip.html id="pycuda" %} / {% include tip.html id="numba" %} / {% include tip.html id="cupy" %} / {% include tip.html id="triton-dsl" %}
+├── 数据科学     {% include tip.html id="rapids" %} (cuDF/cuML/cuGraph/RAFT)
+└── 部署         {% include tip.html id="ngc" %} / {% include tip.html id="container-toolkit" %} / {% include tip.html id="triton-server" %}
 </pre>
 
 这个生态的核心设计哲学是**分层**:底层硬件特性通过 Driver/Runtime 暴露,数学库在其上提供高性能原语,框架再在数学库之上构建算子,最终用户通过 PyTorch/JAX 等高层 API 使用。每层都可以单独"打穿"——需要极致性能时可从 PyTorch 一路下探到 CUTLASS 甚至手写 SASS。下文即按这张导图自底向上逐层展开。
