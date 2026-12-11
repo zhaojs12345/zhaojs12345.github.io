@@ -25,3 +25,72 @@ document.addEventListener('DOMContentLoaded', function () {
   nav.appendChild(btn);
 });
 </script>
+<script>
+/* 文章页左侧目录:从 h2/h3 自动生成,带滚动高亮 */
+document.addEventListener('DOMContentLoaded', function () {
+  var content = document.querySelector('.post-content');
+  if (!content) return;
+
+  var hs = Array.prototype.slice.call(content.querySelectorAll('h2, h3'))
+    .filter(function (h) { return h.textContent.trim(); });
+  if (hs.length < 3) return;
+
+  var nav = document.createElement('nav');
+  nav.className = 'toc';
+  nav.setAttribute('aria-label', '目录');
+
+  var title = document.createElement('div');
+  title.className = 'toc-t';
+  title.textContent = '目录';
+  nav.appendChild(title);
+
+  var ul = document.createElement('ul');
+  var items = [];
+
+  hs.forEach(function (h, i) {
+    if (!h.id) h.id = 'sec-' + i;
+    var text = h.textContent.trim();
+    var li = document.createElement('li');
+    li.className = 'lv' + h.tagName.charAt(1);
+    var a = document.createElement('a');
+    a.href = '#' + h.id;
+    a.textContent = text;
+    a.title = text;
+    li.appendChild(a);
+    ul.appendChild(li);
+    items.push({ li: li, h: h });
+  });
+
+  nav.appendChild(ul);
+  document.body.appendChild(nav);
+
+  var current = -1;
+  function spy() {
+    var idx = 0;
+    for (var i = 0; i < items.length; i++) {
+      if (items[i].h.getBoundingClientRect().top <= 100) idx = i;
+      else break;
+    }
+    if (idx === current) return;
+    if (current >= 0) items[current].li.classList.remove('on');
+    items[idx].li.classList.add('on');
+    current = idx;
+
+    // 当前项滚出目录可视区时,把它带回视野
+    var box = nav.getBoundingClientRect();
+    var row = items[idx].li.getBoundingClientRect();
+    if (row.top < box.top || row.bottom > box.bottom) {
+      nav.scrollTop += row.top - box.top - box.height / 3;
+    }
+  }
+
+  var pending = false;
+  window.addEventListener('scroll', function () {
+    if (pending) return;
+    pending = true;
+    requestAnimationFrame(function () { pending = false; spy(); });
+  }, { passive: true });
+
+  spy();
+});
+</script>

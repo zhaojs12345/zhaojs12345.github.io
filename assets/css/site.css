@@ -617,3 +617,55 @@ footer {
 @media (max-width: 600px) {
   .post-content pre.eco-map { font-size: 11px; }
 }
+
+/* ── 文章页左侧目录(由 custom-head.html 的脚本生成) ── */
+.toc {
+  position: fixed;
+  top: 88px;
+  left: calc(50% - 530px);
+  width: 180px;
+  max-height: calc(100vh - 128px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+  font-size: 12.5px;
+  line-height: 1.55;
+  z-index: 9;
+  scrollbar-width: thin;
+}
+
+.toc-t {
+  margin-bottom: 10px;
+  font-size: 11px;
+  letter-spacing: .08em;
+  color: var(--fg3);
+}
+
+.toc ul {
+  margin: 0;
+  padding: 0;
+  list-style: none;
+  border-left: 1px solid var(--border);
+}
+
+.toc li { margin: 0; }
+
+.toc a {
+  display: block;
+  margin-left: -1px;
+  padding: 4px 10px;
+  border-left: 1px solid transparent;
+  color: var(--fg2) !important;
+  text-decoration: none !important;
+  white-space: nowrap;
+  overflow: hidden;
+  text-overflow: ellipsis;
+  transition: color .12s ease, border-color .12s ease;
+}
+
+.toc a:hover { color: var(--fg) !important; }
+.toc .lv3 a { padding-left: 20px; font-size: 12px; color: var(--fg3) !important; }
+.toc .on > a { color: var(--accent2) !important; border-left-color: var(--accent); }
+.toc .lv3.on > a { color: var(--accent2) !important; }
+
+/* 侧边空间不够时不显示,避免压住正文 */
+@media (max-width: 1099px) { .toc { display: none; } }
