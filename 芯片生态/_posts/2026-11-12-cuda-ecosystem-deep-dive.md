@@ -47,18 +47,7 @@ CUDA 生态
 | Blackwell (sm_100) | 2024.3 | B200 | 支持 Tensor Core 5.0(FP4/FP6)、HBM3e 192GB(8TB/s)、NVLink 5.0(1.8TB/s)、SM 148/160 |
 | Blackwell Ultra (sm_103) | 2025.3 | B300 | 支持 Tensor Core 5.0 + 第二代 Transformer Engine(NVFP4)、HBM3e 288GB(8TB/s)、NVLink 5.0(1.8TB/s)、SM 148/160 |
 
-规格均取各代**数据中心旗舰的 SXM 版本**,PCIe 版本会明显低一档——例如 H100 PCIe 是 HBM2e、2TB/s、SM 114/144。NVLink 带宽按官方口径算双向总和。Blackwell 两代的物理上限都是 160 个、实际启用 148 个,官方另有脚注说明"可用 SM 数与显存容量随 SKU 而异",所以同代不同整机方案也可能再低一档。
-
-注:**SM**(Streaming Multiprocessor,流式多处理器)是 GPU 的基本计算单元,相当于 CPU 的"核",但内部是一组执行单元的集合而非单个标量核心。一块 GPU 由几十到上百个 SM 组成——A100 有 108 个,H100 SXM 有 132 个,整卡算力基本就是"单 SM 能力 × SM 数量 × 频率"。
-
-单个 SM 内部主要包含:
-
-- **CUDA Core**:FP32/INT32 的标量运算单元,另有独立的 FP64 单元
-- **Tensor Core**:矩阵乘加单元,Volta 起引入,这也是表中"把矩阵乘加放进 SM"的含义
-- **寄存器文件**:A100 每 SM 256KB,是 kernel 里局部变量的实际落点
-- **Shared Memory / L1**:A100 每 SM 共 192KB,两者共享同一块物理 SRAM,可按比例配置
-- **Warp Scheduler**:A100 每 SM 4 个,负责在就绪的 warp 之间切换以掩盖访存延迟
-- **LSU / SFU**:访存单元与超越函数单元
+规格均取各代**数据中心旗舰的 SXM 版本**,PCIe 版本会明显低一档——例如 H100 PCIe 是 HBM2e、2TB/s、SM 114/144。NVLink 带宽按官方口径算双向总和。
 
 ### 官方架构图
 
