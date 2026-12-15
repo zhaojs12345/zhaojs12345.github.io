@@ -256,3 +256,13 @@ tpc:
   term: TPC
   desc: >-
     <strong>TPC</strong>(Texture Processing Cluster,纹理处理簇)是 GPC 内的次级分区,通常含 2 个 SM。
+
+mmio:
+  term: MMIO
+  desc: >-
+    <strong>MMIO</strong>(Memory-Mapped I/O,内存映射 I/O)是指把设备的寄存器映射到 CPU 的物理地址空间里,CPU 用普通的读写内存指令就能操作设备寄存器,不需要专门的 I/O 指令。
+
+gsp:
+  term: GSP 固件
+  desc: >-
+    <strong>GSP</strong>(GPU System Processor)是 Turing 起 GPU 片上集成的一颗 RISC-V 微控制器,驱动加载时会把对应的固件灌进去。<span class="tip-p">R515 之后 NVIDIA 把大部分 Resource Manager 逻辑从内核模块卸载到这份固件上运行,开源内核模块因此才成为可能。固件与驱动版本必须配套,不能混用。</span>

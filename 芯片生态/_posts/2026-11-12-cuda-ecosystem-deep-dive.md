@@ -47,18 +47,7 @@ CUDA 生态
 | Blackwell (sm_100) | 2024.3 | B200 | 支持 Tensor Core 5.0(FP4/FP6)、HBM3e 192GB(8TB/s)、NVLink 5.0(1.8TB/s)、SM 148/160 |
 | Blackwell Ultra (sm_103) | 2025.3 | B300 | 支持 Tensor Core 5.0 + 第二代 Transformer Engine(NVFP4)、HBM3e 288GB(8TB/s)、NVLink 5.0(1.8TB/s)、SM 148/160 |
 
-规格均取各代**数据中心旗舰的 SXM 版本**,PCIe 版本会明显低一档——例如 H100 PCIe 是 HBM2e、2TB/s、SM 114/144。NVLink 带宽按官方口径算双向总和。Blackwell 两代的物理上限都是 160 个、实际启用 148 个,官方另有脚注说明"可用 SM 数与显存容量随 SKU 而异",所以同代不同整机方案也可能再低一档。
-
-注:**SM**(Streaming Multiprocessor,流式多处理器)是 GPU 的基本计算单元,相当于 CPU 的"核",但内部是一组执行单元的集合而非单个标量核心。一块 GPU 由几十到上百个 SM 组成——A100 有 108 个,H100 SXM 有 132 个,整卡算力基本就是"单 SM 能力 × SM 数量 × 频率"。
-
-单个 SM 内部主要包含:
-
-- **CUDA Core**:FP32/INT32 的标量运算单元,另有独立的 FP64 单元
-- **Tensor Core**:矩阵乘加单元,Volta 起引入,这也是表中"把矩阵乘加放进 SM"的含义
-- **寄存器文件**:A100 每 SM 256KB,是 kernel 里局部变量的实际落点
-- **Shared Memory / L1**:A100 每 SM 共 192KB,两者共享同一块物理 SRAM,可按比例配置
-- **Warp Scheduler**:A100 每 SM 4 个,负责在就绪的 warp 之间切换以掩盖访存延迟
-- **LSU / SFU**:访存单元与超越函数单元
+规格均取各代**数据中心旗舰的 SXM 版本**,PCIe 版本会明显低一档——例如 H100 PCIe 是 HBM2e、2TB/s、SM 114/144。NVLink 带宽按官方口径算双向总和。
 
 ### 官方架构图
 
@@ -86,9 +75,74 @@ CUDA 生态
 
 ## 一、底层基础层
 
-### 1. CUDA Driver API
+### 1. 驱动
+
+驱动是整个 CUDA 生态里**唯一直接操作硬件**的软件。无论上层走 PyTorch、cuBLAS 还是 Runtime API,最终都收敛到 `libcuda.so` → 内核模块 → GPU硬件 这一条路。可以理解成驱动是连通软硬件之间的桥梁。
+ps:对于硬件设备来说,操作系统下发的所有指令最终都要落到对设备寄存器的读写上。即使是有些免驱的设备,这条路径同样要经过内核里的驱动,只是不需要单独安装了，这种情况下，驱动要么已随内核一起发行,要么由一类设备共用的通用驱动承担。
+
+#### 用户态与内核态
+
+用户态的进程能够访问的资源受到了极大的控制，而运行在内核态的进程可以任意访问。一个进程可以运行在用户态也可以运行在内核态，那它们之间肯定存在用户态和内核态切换的过程。例如：C库接口malloc申请动态内存，malloc的实现内部最终还是会调用brk（）或者mmap（）系统调用来分配内存。
+
+| | 用户态 | 内核态 |
+|---|-------|-------|
+| 谁在跑 | 应用程序、普通动态库 | 操作系统内核、驱动模块 |
+| 能否直接访问硬件 | 不能 | 能({% include tip.html id="mmio" right=true %} 寄存器、中断、DMA) |
+| 可见内存 | 只有本进程的虚拟地址空间 | 任意物理内存 |
+| 崩溃后果 | 段错误,只死本进程 | kernel oops / panic,整机挂掉 |
+| 如何进入 | 系统调用、`ioctl`、`mmap` 陷入内核 | — |
+
+#### 驱动组成
+
+**内核态模块**(Linux):
+
+| 模块 | 职责 |
+|------|-----|
+| `nvidia.ko` | 核心,内含 Resource Manager:设备初始化、显存分配、通道与引擎管理、中断、ECC |
+| `nvidia-uvm.ko` | 统一虚拟内存。`cudaMallocManaged`、page fault、按需页迁移都在这里 |
+| `nvidia-modeset.ko` | 显示模式设置(KMS),数据中心卡用不上但通常仍加载 |
+| `nvidia-drm.ko` | 对接 Linux DRM 框架,用于 PRIME、Wayland |
+| `nvidia-peermem.ko` | GPUDirect RDMA 的对等内存注册,让 IB 网卡能直接注册显存 |
+
+**用户态组件**:
+
+| 组件 | 职责 |
+|------|-----|
+| `libcuda.so` | Driver API 的实现,整个 CUDA 的入口 |
+| `libnvidia-ptxjitcompiler.so` | PTX → SASS 的运行时编译 |
+| `libnvidia-ml.so` | NVML,`nvidia-smi` 的后端,也是各类监控系统的数据源 |
+| `libnvidia-encode/decode.so` | NVENC/NVDEC 的接口层 |
+| `nvidia-persistenced` | 持久化模式守护进程,避免驱动反复初始化带来的秒级延迟 |
+| `nvidia-fabricmanager` | NVSwitch 系统的 fabric 配置,DGX/NVL72 上它不起来多卡就不通 |
+
+用户态到硬件之间并非两段,中间还隔着一层 {% include tip.html id="gsp" %}。Blackwell 起官方主推开源内核模块,也是以它为前提:
+
+```
+用户态 libcuda.so  →  内核态 nvidia.ko  →  GPU 上的 GSP 固件  →  硬件
+```
+
+#### 驱动的核心职能
+
+按实际承担的工作分,**五个核心职能 + 三个管理面**。核心的五项缺一不可,管理面是运维要用但程序本身不依赖的。
+
+**一、设备与上下文管理。** 枚举 GPU、加载 {% include tip.html id="gsp" %}、建立 context。Context 是一切资源的归属单位:一个进程在一块卡上拥有独立的虚拟地址空间、通道与资源句柄,两个进程的设备指针互不相干。Runtime API 所说的 primary context,就是驱动替你隐式建的那一个。对应 `cuInit` / `cuDeviceGet` / `cuCtxCreate`。
+
+**二、显存与虚拟地址空间。** 分配物理显存、维护 GPU 侧页表、管理 BAR 窗口,并提供统一虚拟寻址(UVA)让 CPU 与 GPU 的指针落在同一地址空间;托管内存的 page fault 与按需迁移也在这一层,由 `nvidia-uvm.ko` 承担。对应 `cuMemAlloc` / `cuMemcpy` / `cuMemCreate`。
+
+**三、代码加载与 JIT 编译。** 把 cubin/fatbin 载入 GPU、解析符号、返回函数句柄;当二进制里没有当前架构的 SASS 时,用其中的 PTX 现场编译。编译结果缓存在 `~/.nv/ComputeCache`,这正是某些程序第一次运行格外慢的原因。对应 `cuModuleLoad` / `cuModuleGetFunction`。
+
+**四、工作提交与同步。** 把 kernel launch 与拷贝命令写进命令缓冲区并敲 doorbell;维护 stream 的顺序语义、event 的时间戳与跨流依赖、host 侧的等待。CUDA Graph 则是把整张图一次提交。**五项里只有这一项有快路径**——提交在用户态完成,不陷内核。对应 `cuLaunchKernel` / `cuStreamSynchronize` / `cuEventRecord`。
+
+**五、调度、隔离与错误处理。** 通道到各引擎(Compute / Copy / NVDEC)的分派、进程间的时间片轮转与抢占、MPS 与 MIG 的隔离,以及 ECC、XID 上报、显存页退役,和不可纠正错误之后的 context 作废语义。
+
+三个管理面分别是:**监控**,即 NVML 提供的温度、功耗、时钟、利用率与进程清单,`nvidia-smi` 的全部数据来自这里;**多卡互联**,包括 P2P 建链与地址互映射、GPUDirect RDMA 的显存注册、与 Fabric Manager 协同配置 NVSwitch;**版本兼容**,即驱动与 Toolkit 之间的版本契约,它不是运行时功能,却决定了容器能不能起来。
+
+回到前面那条快慢路径的划分:**第一、二、三项全是慢路径**,每次调用都要陷内核;**只有第四项有快路径**。这解释了工程上那条经验——初始化、显存分配、模块加载都应在启动阶段一次做完,热循环里只留 launch。
+
+#### nvidia-smi
+
 最底层的接口,直接与 GPU 驱动交互。
-- 通过nvidia-smi系列指令可以获取到芯片的基本信息，如内存，功率，温度等等
+- 获取到芯片基本信息，如内存，功率，温度等等
 - PCIe 实时吞吐:TX/RX 带宽(nvidia-smi dmon)
 - NVLink / NVSwitch （nvidia-smi nvlink -s）;H800 8 卡机经 NVSwitch 全互联,由 Fabric Manager 管理
 - MIG(Multi-Instance GPU)把一张卡硬件分区成多个隔离实例(SM/L2/显存/带宽物理隔离)；nvidia-smi mig -lgip
@@ -133,25 +187,198 @@ nvidia-smi mig -lgip              # 列出可用的 GPU 实例 profile
 nvidia-smi mig -cgi 1g.10gb -C    # 创建一个 1g.10gb 实例
 nvidia-smi                        # MIG 开启后,每个实例显示成独立"设备"
 
-### 2. CUDA Runtime API
-对 Driver API 的高级封装,是大多数开发者的入口。
-- 隐式 context 管理,`cudaMalloc`/`cudaMemcpy`/`cudaLaunchKernel`
-- 对应头文件:`cuda_runtime.h`,链接库:`libcudart.so`
-- 提供 lazy initialization,首次 CUDA 调用时自动初始化
+### 2. CUDA Runtime
+
+Runtime API 是 CUDA Toolkit 提供的高层封装,头文件 `cuda_runtime.h`,链接库 `libcudart.so`。绝大多数开发者和深度学习框架实际用的都是它——写 `cudaMalloc`、写三尖括号启动 kernel,走的就是这一层。
+
+#### 定位:它不绕过驱动,而是坐在驱动上面
+
+调用链是三段:
+
+```
+你的代码  →  libcudart.so (Runtime API)  →  libcuda.so (Driver API)  →  内核模块  →  GPU
+```
+
+Runtime API 没有任何绕过 Driver API 的特权通道,**它能做的事 Driver API 都能做**,区别只在谁来管理那些琐碎的状态。这里有一条关键的版本边界:
+
+| | 跟谁走 | 谁提供 |
+|---|-------|-------|
+| `libcudart.so` | CUDA Toolkit 版本 | Toolkit,可随应用一起分发,也可静态链接(`cudart_static`) |
+| `libcuda.so` | **驱动版本** | 驱动安装包,只能由宿主机提供 |
+
+容器里绝大多数"CUDA 版本不匹配"的报错都出在这条线上:镜像里带的是 Toolkit(`libcudart`),宿主机提供的是驱动(`libcuda`),两者的兼容关系由驱动版本决定,不是由镜像里的 CUDA 版本决定。
+
+#### 与 Driver API 的关系
+
+两套 API 功能基本对等,差别在抽象层级:
+
+| | Driver API | Runtime API |
+|---|-----------|------------|
+| Context | 显式 `cuCtxCreate`,自己管压栈出栈 | 隐式,首次调用时惰性创建 primary context |
+| 模块加载 | 显式 `cuModuleLoad` + `cuModuleGetFunction` | 由 `nvcc` 把 fatbinary 嵌进可执行文件并自动注册 |
+| 启动 kernel | `cuLaunchKernel`,参数打包成指针数组 | `kernel<<<grid, block>>>(args)`,由 `nvcc` 翻译 |
+| 错误类型 | `CUresult` | `cudaError_t`(与前者一一对应但枚举值不同) |
+| 典型使用者 | 框架、JIT 编译器、运行时库 | 应用代码、算子实现 |
+
+**primary context 是两者的交汇点。** Runtime 为每个设备维护一个 primary context,进程内所有 host 线程共享它;而 `cuCtxCreate` 创建的是独立 context。如果一个进程里既有 Runtime 代码又有 Driver API 代码(用 CuPy 或 Triton 时很常见),应当用 `cuDevicePrimaryCtxRetain` 拿到 Runtime 在用的那一个,而不是另建一个——否则两边的显存指针互不可见。
+
+**什么时候仍然需要直接用 Driver API**:运行期动态加载 cubin 或 PTX(Triton、CuPy 这类 JIT 路线必须如此)、部署环境不装 Toolkit、需要精细控制 context 的创建与销毁、需要多 context 做隔离。
+
+#### 核心功能
+
+| 类别 | 主要接口 |
+|------|---------|
+| 设备管理 | `cudaSetDevice`、`cudaGetDeviceProperties`、`cudaDeviceReset` |
+| 显存管理 | `cudaMalloc` / `cudaFree`、`cudaMemcpy`、`cudaMallocManaged`(托管内存)、`cudaHostAlloc`(锁页内存) |
+| 流序分配器 | `cudaMallocAsync` / `cudaFreeAsync` 与内存池 `cudaMemPool` |
+| 启动 kernel | `kernel<<<...>>>`、`cudaLaunchKernel`、`cudaFuncSetAttribute`(调整动态共享内存上限等) |
+| 流与事件 | `cudaStreamCreate`、`cudaEventRecord`、`cudaStreamWaitEvent`、流优先级 |
+| 图 | stream capture、`cudaGraphInstantiate`、`cudaGraphLaunch` |
+| 同步 | `cudaStreamSynchronize`、`cudaDeviceSynchronize` |
+| 错误处理 | `cudaGetLastError`、`cudaPeekAtLastError` |
+| 占用率计算 | `cudaOccupancyMaxActiveBlocksPerMultiprocessor` |
+
+有两处值得单独记住,它们都直接接着上一节的快慢路径:
+
+**惰性初始化的代价集中在第一次调用。** 第一次 CUDA 调用会触发 primary context 创建,耗时在百毫秒量级并吃掉数百 MB 显存。CUDA 12 起默认 `CUDA_MODULE_LOADING=LAZY`,模块按需加载而非启动时全量注册,显著缩短启动时间、也减少无谓的显存占用。测性能时第一次迭代必须排除在外,原因就在这里。
+
+**`cudaMallocAsync` 是驱动层面的显存池。** 它基于 VMM 接口实现,分配与释放挂在流的时序上,复用已有显存而不每次陷内核。这正是前面说的"慢路径"的官方解法——在它出现之前,各框架只能自己造显存池。
 
 ### 3. PTX(Parallel Thread Execution)
-NVIDIA 定义的虚拟 ISA,介于 CUDA C++ 与机器码之间。
+
+并行线程执行(PTX)是一种虚拟机指令集架构,从一开始就是 CUDA 的一部分。可以把 PTX 视为 NVIDIA CUDA GPU 计算平台的汇编语言。
+
 - 类似 LLVM IR,跨 GPU 架构可移植
 - 可用 NVRTC 在运行时从 PTX JIT 编译为 SASS
 - 是 `nvcc` 中间产物,也可手写嵌入 `.cu` 文件
 
+#### PTX 长什么样
+
+一个 `out[i] = in[i] + 1.0f` 的 kernel,PTX 大致是这样:
+
+```ptx
+.visible .entry _Z3addPf(
+        .param .u64 _Z3addPf_param_0
+)
+{
+        .reg .f32       %f<3>;
+        .reg .b64       %rd<3>;
+
+        ld.param.u64    %rd1, [_Z3addPf_param_0];
+        cvta.to.global.u64      %rd2, %rd1;
+        ld.global.f32   %f1, [%rd2];
+        add.f32         %f2, %f1, 0f3F800000;
+        st.global.f32   [%rd2], %f2;
+        ret;
+}
+```
+
+自己生成一份看看:
+
+```bash
+nvcc -ptx kernel.cu -o kernel.ptx
+```
+
+一眼区分 PTX 与 SASS 的办法是看寄存器:PTX 里的 `%f1`、`%rd2` 是**虚拟寄存器,数量无限**,`.reg .f32 %f<3>` 只是声明这段代码要用几个;真实硬件每线程最多 255 个寄存器,**寄存器分配是 `ptxas` 在 PTX → SASS 这一步才做的**。所以单看 PTX 判断不了 occupancy,得用 `ptxas -v` 或直接看 SASS。
+
+延伸阅读:NVIDIA 官方博客 [Understanding PTX, the Assembly Language of CUDA GPU Computing](https://developer.nvidia.cn/blog/understanding-ptx-the-assembly-language-of-cuda-gpu-computing/)。
+
 ### 4. SASS(Shader Assembly)
-真正的 GPU 机器码,架构相关(sm_80/sm_90 等)。
+
+SASS 是 GPU 真正执行的原生机器码,由 `ptxas` 从 PTX 编译而来,与具体架构绑定(`sm_80`、`sm_90` 等)。如果说 PTX 是 CUDA 的"汇编语言",那 SASS 才是这颗芯片的汇编语言——PTX 还要再翻译一次,SASS 直接送进 SM 执行。
+
 - `cuobjdump --dump-sass` 可反汇编查看
 - 调优极致性能时需阅读 SASS 确认 stall / bank conflict
 
+#### SASS 长什么样
+
+还是那个 `out[i] = in[i] + 1.0f`,编到 `sm_80` 之后大致是:
+
+```
+        /*0000*/     MOV R1, c[0x0][0x28] ;
+        /*0010*/     S2R R0, SR_CTAID.X ;
+        /*0020*/     ULDC.64 UR4, c[0x0][0x118] ;
+        /*0030*/     IMAD R0, R0, c[0x0][0x0], R3 ;
+        /*0040*/     IMAD.WIDE R2, R0, R5, c[0x0][0x160] ;
+        /*0050*/     LDG.E R0, [R2.64] ;
+        /*0060*/     FADD R0, R0, 1 ;
+        /*0070*/     STG.E [R2.64], R0 ;
+        /*0080*/     EXIT ;
+```
+
+自己生成一份:
+
+```bash
+nvcc -cubin -arch=sm_80 kernel.cu -o kernel.cubin
+cuobjdump -sass kernel.cubin      # 反汇编
+nvdisasm -c kernel.cubin          # 带控制流的反汇编
+```
+
+和 PTX 对照着看,三处差别最明显:
+
+**寄存器是实的。** `R0`、`R1` 是编号固定的物理寄存器,不再是 PTX 里数量无限的 `%f1`。所以**只有看 SASS(或 `ptxas -v`)才知道一个 kernel 真实用了多少寄存器、会不会限制 occupancy**。
+
+**多了常量存储访问。** `c[0x0][0x28]`、`c[0x0][0x160]` 是 constant bank,kernel 参数、grid 维度这些都由驱动预先放在这里,kernel 启动时不是"传参"而是读常量存储。
+
+**指令是这一代硬件专有的。** `LDG`(global load)、`STG`、`S2R`(读特殊寄存器)、`ULDC`(uniform 常量加载,Turing 起才有)。每代架构的指令集都会变,NVIDIA 也不提供完整的 SASS 指令手册,只在 CUDA Binary Utilities 里列出助记符。
+
+实际调优时最常从 SASS 里找这几样东西:`HMMA` / `IMMA` 确认 Tensor Core 指令有没有真的生成;`LDG.E.128` 确认访存有没有被向量化;**`STL` / `LDL` 则是坏消息——它们是 local memory 访问,意味着寄存器不够用、发生了 spill**。
+
+延伸阅读:NVIDIA 官方文档 [CUDA Binary Utilities](https://docs.nvidia.com/cuda/cuda-binary-utilities/)。
+
 ### 5. NVVM IR
-基于 LLVM IR 的中间表示,是 `libNVVM` 编译器后端的输入格式,供第三方编译器(如 MLIR、Julia、Numba)生成 GPU 代码使用。
+
+NVVM IR 是基于 LLVM IR 的中间表示,也是 `libNVVM` 编译器后端的输入格式。它在整条编译链里的位置比 PTX 更靠前:`nvcc` 内部的设备端前端 `cicc` 先把 `.cu` 降到 NVVM IR,再由 libNVVM 生成 PTX。
+
+```
+.cu  →[cicc]→  NVVM IR  →[libNVVM]→  PTX  →[ptxas]→  SASS
+```
+
+它的意义在于**给第三方编译器留了一个接入点**。任何已经基于 LLVM 的语言或框架——Numba、Julia、MLIR、Triton 的早期后端——都不必自己生成 PTX 文本,只要产出符合 NVVM 规范的 LLVM IR,剩下的交给 libNVVM。这也是为什么 Python 写的 kernel 能编译成 GPU 代码:Numba 的 `@cuda.jit` 走的正是这条路。
+
+NVVM IR 不是任意的 LLVM IR,而是一个**受约束的子集加一组约定**:地址空间有固定编号(1 是 global、3 是 shared、4 是 constant、5 是 local),GPU 专有能力通过 `llvm.nvvm.*` intrinsic 暴露,kernel 入口靠 `nvvm.annotations` 元数据标记。
+
+#### NVVM IR 长什么样
+
+同一个 `out[i] = in[i] + 1.0f`,NVVM IR 大致是:
+
+```llvm
+define void @add(float addrspace(1)* %out) {
+entry:
+  %tid = call i32 @llvm.nvvm.read.ptx.sreg.tid.x()
+  %idx = zext i32 %tid to i64
+  %ptr = getelementptr inbounds float, float addrspace(1)* %out, i64 %idx
+  %val = load float, float addrspace(1)* %ptr, align 4
+  %res = fadd float %val, 1.000000e+00
+  store float %res, float addrspace(1)* %ptr, align 4
+  ret void
+}
+
+declare i32 @llvm.nvvm.read.ptx.sreg.tid.x()
+
+!nvvm.annotations = !{!0}
+!0 = !{void (float addrspace(1)*)* @add, !"kernel", i32 1}
+```
+
+三处 NVVM 特有的痕迹:`addrspace(1)` 标明这是全局内存指针;`llvm.nvvm.read.ptx.sreg.tid.x` 这类 intrinsic 对应 PTX 里的特殊寄存器 `%tid.x`;末尾的 `nvvm.annotations` 把 `@add` 标记为 kernel 而非普通设备函数——没有这条元数据,它编出来只是个 `.func`,不是可启动的 `.entry`。
+
+用 Numba 可以直接把它打印出来:
+
+```python
+from numba import cuda
+
+@cuda.jit
+def add(out):
+    i = cuda.grid(1)
+    out[i] += 1.0
+
+print(add.inspect_llvm())   # NVVM IR
+print(add.inspect_asm())    # 生成的 PTX
+```
+
+**和 PTX 的分工**:NVVM IR 仍是编译器世界的通用表示,带类型系统、SSA、可做各种 LLVM 优化 pass;PTX 已经是面向 GPU 执行模型的虚拟汇编。所以优化主要发生在 NVVM 这一层,PTX 之后只剩寄存器分配和指令调度。
+
+延伸阅读:NVIDIA 官方文档 [NVVM IR Specification](https://docs.nvidia.com/cuda/nvvm-ir-spec/)。
 
 ---
 
@@ -168,6 +395,34 @@ Grid → Block → Warp(32 线程)→ Thread
 - **Block**:共享 Shared Memory 和 `__syncthreads()`
 - **Grid**:一次 kernel launch 的全部 blocks
 
+这套层次在代码里的样子:
+
+```cpp
+__global__ void saxpy(int n, float a, const float* x, float* y) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;   // 算出全局线程号
+    if (i < n) y[i] = a * x[i] + y[i];               // 边界判断不能省
+}
+
+// host 侧
+int block = 256;                       // 每 block 的线程数,取 32 的整数倍
+int grid  = (n + block - 1) / block;    // 向上取整,保证覆盖 n 个元素
+saxpy<<<grid, block>>>(n, 2.0f, d_x, d_y);
+```
+
+这几行里藏着四条规则:
+
+**全局线程号要自己算。** CUDA 只给你 `blockIdx`(当前 block 的编号)、`blockDim`(每 block 多少线程)和 `threadIdx`(block 内的编号),拼成全局索引是你的事。
+
+**边界判断必须写。** `grid` 是向上取整的,最后一个 block 多半有线程越界,少了 `if (i < n)` 就是写坏内存。
+
+**block 大小取 32 的倍数。** warp 是 32 线程的调度粒度,取 100 这种数会让最后一个 warp 只有 4 个线程干活,其余 28 个空转。常用 128/256/512,具体最优值要实测。
+
+**一个 block 整体驻留在一个 SM 上。** 所以 `__syncthreads()` 只能同步 block 内部,跨 block 没有同步原语(Hopper 的 cluster 是例外)。block 大小同时决定了每 SM 能驻留几个 block,也就决定了 occupancy。
+
+还有一条不在代码里但更要紧的:**同一个 warp 里的 32 个线程共用一个程序计数器**。如果它们走进了不同的 `if` 分支,硬件只能把两条分支**串行**执行一遍,各自屏蔽不参与的线程,这就是 warp divergence。所以条件判断尽量让整个 warp 走同一侧——按 `threadIdx.x / 32` 分支比按 `threadIdx.x % 2` 分支快得多。
+
+延伸阅读:[CUDA C++ Programming Guide — Programming Model](https://docs.nvidia.com/cuda/cuda-c-programming-guide/index.html#programming-model)。
+
 ### 内存层次
 
 | 层级 | 访问范围 | 延迟 | 容量 |
@@ -179,11 +434,70 @@ Grid → Block → Warp(32 线程)→ Thread
 | Constant Memory | 全 GPU(只读) | 广播时=register | 64KB |
 | Texture Memory | 全 GPU(只读,空间局部性缓存) | 同 L1 | — |
 
+各层在代码里怎么声明,一个 3 点 stencil 就能全用上:
+
+```cpp
+__constant__ float coeff[3];                 // constant memory,host 侧用 cudaMemcpyToSymbol 写入
+
+__global__ void stencil(const float* in, float* out, int n) {
+    __shared__ float tile[258];              // shared memory,block 内共享
+    int gid = blockIdx.x * blockDim.x + threadIdx.x;
+    int lid = threadIdx.x + 1;
+    float acc = 0.0f;                        // register,每个线程私有一份
+
+    tile[lid] = in[gid];                     // global → shared
+    if (threadIdx.x == 0) {                  // 由 0 号线程补齐左右halo
+        tile[0]   = in[gid - 1];
+        tile[257] = in[gid + blockDim.x];
+    }
+    __syncthreads();                         // 等 block 内所有写入完成
+
+    for (int k = 0; k < 3; ++k) acc += coeff[k] * tile[lid + k - 1];
+    out[gid] = acc;
+}
+```
+
+写 kernel 时真正影响性能的是下面三条,每一条都对应内存层次里的一个硬件细节:
+
+**合并访存(coalescing)。** 同一个 warp 的 32 个线程如果访问连续地址,硬件能合并成少数几个事务;如果地址跳着走,就退化成 32 次独立访存,带宽直接掉一个数量级。上面 `in[gid]` 是连续的,所以这一步是合并的;把它改成 `in[gid * 2]` 性能立刻减半。
+
+**bank conflict。** Shared Memory 分成 32 个 bank,同一 warp 内若有多个线程访问同一 bank 的不同地址,访问会被串行化。典型触发场景是二维数组按列访问,常见解法是给每行多padding 一个元素(`tile[32][33]`)把访问错开。
+
+**动态共享内存。** 上面 `tile` 的大小是编译期常量。如果要运行时决定,用 `extern __shared__ float tile[];` 声明,并在启动时通过第三个参数给出字节数:`kernel<<<grid, block, bytes>>>()`。超过默认 48KB 的话还要先调 `cudaFuncSetAttribute` 提高上限。
+
+延伸阅读:[CUDA C++ Best Practices Guide — Memory Optimizations](https://docs.nvidia.com/cuda/cuda-c-best-practices-guide/index.html#memory-optimizations)。
+
 ### 执行模型新特性(Hopper/H100)
 
 - **TMA(Tensor Memory Accelerator)**:专用异步 bulk 数据搬运引擎,从 global → shared,无需 thread 参与地址计算
 - **warpgroup MMA**:4 个 warp 协作完成 wgmma 指令,吞吐是 Ampere 的 2×
 - **Thread Block Cluster**:多个 block 组成 cluster,共享 Distributed Shared Memory(DSMEM),跨 SM 低延迟通信
+
+Cluster 是这三者里唯一改变了编程模型的——它在 Grid 和 Block 之间插进了一层新的层次,也第一次让**跨 block 通信**成为可能:
+
+```cpp
+#include <cooperative_groups.h>
+namespace cg = cooperative_groups;
+
+__global__ void __cluster_dims__(2, 1, 1) kernel(float* out) {
+    __shared__ float smem[256];
+    cg::cluster_group cluster = cg::this_cluster();
+
+    smem[threadIdx.x] = threadIdx.x;
+    cluster.sync();                                   // 同步整个 cluster,而非单个 block
+
+    // 直接读另一个 block 的 shared memory
+    unsigned peer = cluster.block_rank() ^ 1;
+    float* remote = cluster.map_shared_rank(smem, peer);
+    out[threadIdx.x] = remote[threadIdx.x];
+}
+```
+
+在此之前,两个 block 想交换数据只能绕道 global memory,现在可以直接映射到对端 SM 的 shared memory 上读写,延迟低一个量级。代价是一个 cluster 内的 block 必须被调度到同一个 GPC 内,所以 cluster 不能开太大(可移植的上限是 8)。
+
+TMA 和 wgmma 则相反,**基本不出现在手写 CUDA C++ 里**。它们没有对应的 C++ intrinsic,要用就得内联 PTX(`cp.async.bulk.tensor`、`wgmma.mma_async`),而且必须用 `-arch=sm_90a` 这个带 `a` 后缀的架构目标才能编译。实际工程里它们几乎总是通过 CUTLASS/CuTe 或 Triton 间接用上——这也是为什么 Hopper 时代"手写 kernel 打不过模板库"的说法开始成立。
+
+延伸阅读:NVIDIA 官方博客 [NVIDIA Hopper Architecture In-Depth](https://developer.nvidia.com/blog/nvidia-hopper-architecture-in-depth/)。
 
 ---
 
@@ -195,17 +509,121 @@ NVIDIA 的 CUDA 编译器驱动,不是真正的编译器前端。
 - 核心流程:`.cu` → `cicc`(NVVM IR)→ `ptxas`(SASS/cubin)→ fatbinary → 嵌入可执行文件
 - 重要参数:`-arch=sm_90`(实体架构)、`-gencode`(多架构 fatbin)、`--ptxas-options=-v`(寄存器/shared mem 用量)
 
+日常用到的四条命令:
+
+```bash
+nvcc -arch=sm_90 -o app main.cu                    # 只为 Hopper 生成
+
+nvcc -gencode arch=compute_80,code=sm_80 \
+     -gencode arch=compute_90,code=sm_90 \
+     -gencode arch=compute_90,code=compute_90 \
+     -o app main.cu                                # 两份 SASS + 一份 PTX 兜底
+
+nvcc --ptxas-options=-v -arch=sm_90 -c kernel.cu   # 打印寄存器与 shared mem 用量
+nvcc --dryrun -arch=sm_90 main.cu                  # 只打印它内部会调哪些程序,不真编译
+```
+
+第二条里 `code=sm_90` 与 `code=compute_90` 的区别前面讲过:前者产出 SASS,后者产出 PTX。**最后那行 PTX 是给未来架构兜底的**,少了它,换新卡就是 `no kernel image is available for execution on the device`。PyTorch 源码编译时写的 `TORCH_CUDA_ARCH_LIST="9.0+PTX"`,那个 `+PTX` 就是在加这一行。
+
+`--dryrun` 是理解 `nvcc` 最直接的办法,它会把内部的每一步原样打印出来:
+
+```
+#$ cicc ... -o kernel.ptx                     # .cu → NVVM IR → PTX
+#$ ptxas -arch=sm_90 kernel.ptx -o kernel.cubin  # PTX → SASS
+#$ fatbinary --create=kernel.fatbin ...        # 打包多架构产物
+#$ gcc ... -c kernel.cpp1.ii                   # host 代码交给系统编译器
+#$ nvlink / g++ ...                            # 链接
+```
+
+可以看到 `nvcc` **本身不编译任何代码**,它只是按顺序调用 `cicc`、`ptxas`、`fatbinary` 和系统编译器——所谓"编译器驱动"就是这个意思。
+
+延伸阅读:[NVCC 官方文档](https://docs.nvidia.com/cuda/cuda-compiler-driver-nvcc/)。
+
 ### 2. NVRTC(NVIDIA Runtime Compilation)
 在运行时把 CUDA C++ 字符串编译为 PTX 或 cubin。
 - TensorRT、Triton、JAX XLA 等框架的 JIT 编译依赖它
 - 支持 C++17,可在运行时根据 shape/dtype 特化 kernel
 
+典型用法是"拼字符串 → 编译 → 加载":
+
+```cpp
+const char* src = R"(
+extern "C" __global__ void scale(float* y, float a, int n) {
+    int i = blockIdx.x * blockDim.x + threadIdx.x;
+    if (i < n) y[i] *= a;
+})";
+
+nvrtcProgram prog;
+nvrtcCreateProgram(&prog, src, "scale.cu", 0, nullptr, nullptr);
+const char* opts[] = {"--gpu-architecture=compute_90", "-std=c++17"};
+nvrtcCompileProgram(prog, 2, opts);               // 失败时用 nvrtcGetProgramLog 取错误
+
+size_t sz; nvrtcGetPTXSize(prog, &sz);
+std::vector<char> ptx(sz);
+nvrtcGetPTX(prog, ptx.data());                    // 产物是 PTX 文本
+
+CUmodule mod; CUfunction fn;                      // 加载只能走 Driver API
+cuModuleLoadData(&mod, ptx.data());
+cuModuleGetFunction(&fn, mod, "scale");
+```
+
+三个要点。**产物是 PTX 或 cubin,不是可执行文件**,所以加载必须用 Driver API 的 `cuModuleLoadData`——这正是前面说"框架为什么还要直接用 Driver API"的典型场景。**kernel 必须加 `extern "C"`**,否则 C++ name mangling 会让 `cuModuleGetFunction` 按名字找不到它(或者用 `nvrtcAddNameExpression` 查出 mangled name)。**编译是在进程内完成的**,不需要机器上装 `nvcc`,这是 NVRTC 相对"调用 nvcc 落盘"方案的根本优势。
+
+延伸阅读:[NVRTC 官方文档](https://docs.nvidia.com/cuda/nvrtc/)。
+
 ### 3. ptxas
 PTX → SASS 汇编器,`nvcc` 内部调用,也可独立使用。
 - `--verbose` 输出寄存器数、shared mem 占用、spill 量
 
+**寄存器分配和指令调度都发生在这一步**,所以它的输出是判断 kernel 资源占用的第一手依据:
+
+```
+ptxas info    : Compiling entry function '_Z6stencilPKfPfi' for 'sm_90'
+ptxas info    : Function properties for _Z6stencilPKfPfi
+    0 bytes stack frame, 0 bytes spill stores, 0 bytes spill loads
+ptxas info    : Used 32 registers, 1032 bytes smem, 380 bytes cmem[0]
+```
+
+四个数字的读法:
+
+| 字段 | 含义 | 看它干什么 |
+|------|-----|-----------|
+| `Used N registers` | 每线程寄存器数 | 决定 occupancy。每 SM 寄存器总量固定(通常 64K 个),用得越多能驻留的 warp 越少 |
+| `spill stores / loads` | 寄存器溢出到 local memory 的字节数 | **非 0 就是警告信号**,说明寄存器不够,访存退化到显存,对应 SASS 里的 `STL`/`LDL` |
+| `N bytes smem` | 静态 shared memory 占用 | 同样限制 occupancy,与寄存器是两条独立的约束 |
+| `cmem[0]` | 常量存储占用 | 主要是 kernel 参数,一般不用管 |
+
+寄存器压力太大时有两种压法:编译期加 `-maxrregcount=N` 全局限制,或者在 kernel 上写 `__launch_bounds__(256, 4)` 告诉编译器"每 block 256 线程、每 SM 至少驻留 4 个 block",让它按这个目标分配。两者都是用更多 spill 换更高 occupancy,**哪个划算必须实测**。
+
+延伸阅读:[NVCC 文档 — ptxas 选项](https://docs.nvidia.com/cuda/cuda-compiler-driver-nvcc/index.html#ptxas-options)。
+
 ### 4. cuobjdump / nvdisasm
 反汇编工具,查看 fatbin 内的 PTX 和 SASS。
+
+两者分工不同:**`cuobjdump` 处理的是可执行文件或库这类"容器"**,能列出里面打包了哪些架构的产物;**`nvdisasm` 只认 cubin**,但反汇编能力更强,能输出控制流图。
+
+```bash
+cuobjdump -lelf -lptx app          # 列出 fatbin 里有哪些架构的 SASS 和 PTX
+cuobjdump -sass app                # 反汇编其中的 SASS
+cuobjdump -ptx  app                # 导出其中的 PTX
+cuobjdump -xelf all app            # 把每个架构的 cubin 抽出来存成文件
+
+nvdisasm -c kernel.cubin           # 带控制流标注的反汇编
+nvdisasm -cfg kernel.cubin | dot -Tpng -o cfg.png   # 直接出控制流图
+```
+
+最常用的其实是第一条。排查"换卡跑不起来"时,先看二进制里到底带了什么:
+
+```
+$ cuobjdump -lelf -lptx libmylib.so
+ELF file    1: mylib.sm_80.cubin
+ELF file    2: mylib.sm_90.cubin
+PTX file    1: mylib.compute_90.ptx
+```
+
+这个输出说明它能在 sm_80、sm_90 上直接跑,在更新的架构上则靠那份 `compute_90` 的 PTX 做 JIT。如果某张卡两样都对不上,就会报 `no kernel image is available`。
+
+延伸阅读:[CUDA Binary Utilities](https://docs.nvidia.com/cuda/cuda-binary-utilities/)。
 
 ### 5. Nsight 性能分析工具(ncu / nsys)
 NVIDIA 的两款性能分析器,层级互补:nsys 先做系统级定位,ncu 再做单 kernel 下钻。
@@ -332,6 +750,30 @@ ncu 生成 `.ncu-rep`,核心是几个 section。
 ### 7. cuda-gdb
 GPU 调试器,支持在 device kernel 内设断点、查看寄存器/shared mem。
 
+要能调试,编译时必须带设备端调试信息:
+
+```bash
+nvcc -g -G -arch=sm_90 kernel.cu -o app     # -g 是 host,-G 是 device
+cuda-gdb ./app
+```
+
+常用命令都是在 gdb 基础上加了"线程选择"这一层:
+
+```
+(cuda-gdb) break kernel.cu:42
+(cuda-gdb) run
+(cuda-gdb) cuda thread                  # 当前停在哪个 block/thread
+(cuda-gdb) cuda block 2 thread 33       # 切换到指定线程的上下文
+(cuda-gdb) info cuda warps              # 看各 warp 的状态与 PC
+(cuda-gdb) print tile[threadIdx.x]      # 查 shared memory
+```
+
+**`-G` 会关掉几乎所有设备端优化**,性能可能差几倍,而且**优化开关本身会改变 bug 的表现**——竞态和未初始化内存这类问题常常一加 `-G` 就不复现了。所以它适合定位逻辑错误和越界,不适合排查性能问题。
+
+**内存越界和竞态优先用 compute-sanitizer**,它不需要重编译、开销也小得多;cuda-gdb 留给"需要逐线程看变量值"的场合。
+
+延伸阅读:[cuda-gdb 官方文档](https://docs.nvidia.com/cuda/cuda-gdb/)。
+
 ---
 
 ## 四、核心数学库
@@ -342,6 +784,33 @@ GPU 调试器,支持在 device kernel 内设断点、查看寄存器/shared mem�
 - **cuBLASLt**:轻量级版本,支持自定义 epilogue(如 bias+ReLU 融合)、混合精度(FP8 on H100)
 - **cuBLASMp**:多 GPU/多节点 BLAS,基于 NCCL+cuBLAS
 
+```cpp
+cublasHandle_t h;
+cublasCreate(&h);
+const float alpha = 1.0f, beta = 0.0f;
+
+// 注意:cuBLAS 是列主序。要算行主序的 C = A×B,
+// 最省事的办法是交换 A、B 的位置并对调 m、n
+cublasSgemm(h, CUBLAS_OP_N, CUBLAS_OP_N,
+            N, M, K,
+            &alpha, dB, N, dA, K,
+            &beta,  dC, N);
+```
+
+**列主序是第一个坑。** cuBLAS 沿袭 Fortran 的 BLAS 约定,而 C/C++ 和 PyTorch 都是行主序。直接按直觉传参,算出来的是转置的结果。上面那种交换 A/B 的写法等价于利用 `(AB)ᵀ = BᵀAᵀ`,不需要真的转置数据。
+
+**第二个坑是精度模式。** Ampere 起默认允许把 FP32 输入降到 TF32 在 Tensor Core 上算,速度快数倍但尾数只有 10 位。要严格 FP32 得显式关掉:
+
+```cpp
+cublasSetMathMode(h, CUBLAS_PEDANTIC_MATH);   // 禁用 TF32
+```
+
+PyTorch 里对应的开关是 `torch.backends.cuda.matmul.allow_tf32`。对精度敏感的科学计算必须确认这一项,训练场景一般开着。
+
+**handle 要复用。** `cublasCreate` 会分配 workspace 并触发初始化,属于慢路径,应该每个线程/每张卡建一次长期持有,不能每次调用都建。
+
+延伸阅读:[cuBLAS 官方文档](https://docs.nvidia.com/cuda/cublas/)。
+
 ### 2. cuDNN
 深度学习算子库,最核心的 AI 基础库。
 - Conv(前向/反向)、Pooling、BatchNorm、LayerNorm、Softmax、Attention
@@ -349,11 +818,47 @@ GPU 调试器,支持在 device kernel 内设断点、查看寄存器/shared mem�
 - Graph API(v8+):描述算子图,让 cuDNN 自动融合和选 algo
 - 支持 FP32/TF32/FP16/BF16/INT8/FP8(Hopper)
 
+cuDNN 的 API 风格和别的库不同:**v8 之后主推 Graph API,不再是"一个函数算一个算子"**,而是先把计算描述成图,再交给它选实现:
+
+```
+创建张量描述符 → 描述算子节点(如 Conv + Bias + ReLU)
+    → 组成 operation graph → 查询 heuristics 拿候选 plan
+    → 挑一个 execute
+```
+
+这样做是为了**让 cuDNN 有融合的空间**:Conv+Bias+ReLU 作为一张图提交,它可以生成一个融合 kernel,而不是跑三趟显存。手写调用三个独立算子就拿不到这个收益。
+
+实际工程里很少直接写这套 C API,通常经由 PyTorch。两个与之相关、经常要调的开关:
+
+```python
+torch.backends.cudnn.benchmark = True       # 首次遇到新 shape 时实测各算法,之后复用最优解
+torch.backends.cudnn.deterministic = True   # 强制可复现,但会排除部分非确定性算法
+```
+
+`benchmark` 对固定 shape 的训练很值,但**如果输入 shape 一直变(变长序列、动态 batch),它会反复试跑、反而更慢**。
+
+延伸阅读:[cuDNN 官方文档](https://docs.nvidia.com/deeplearning/cudnn/)。
+
 ### 3. cuFFT
 快速傅里叶变换。
 - 1D/2D/3D,实数/复数,单/双精度
 - `cufftPlanMany` 支持批量 FFT(信号处理、科学计算)
 - **cuFFTMp**:多 GPU 分布式 FFT
+
+```cpp
+cufftHandle plan;
+cufftPlan1d(&plan, nx, CUFFT_C2C, batch);          // 建计划:长度、类型、批量数
+cufftExecC2C(plan, d_in, d_out, CUFFT_FORWARD);    // 执行
+cufftDestroy(plan);
+```
+
+**plan 必须复用。** 建计划会做算法选择并分配 workspace,开销远大于一次变换本身。正确做法是启动时建好、循环里只调 `cufftExec*`。
+
+**R2C 的输出长度是 `n/2+1` 而不是 `n`。** 实数输入的频谱共轭对称,cuFFT 只存一半。按 `n` 分配输出缓冲区不会报错,但会读到越界数据——这是实际工程中最常见的 cuFFT bug。
+
+**cuFFT 不做归一化。** 正变换后再逆变换,结果会放大 `n` 倍,要自己除回去。
+
+延伸阅读:[cuFFT 官方文档](https://docs.nvidia.com/cuda/cufft/)。
 
 ### 4. cuSPARSE
 稀疏矩阵运算。
@@ -361,16 +866,82 @@ GPU 调试器,支持在 device kernel 内设断点、查看寄存器/shared mem�
 - 支持 CSR/CSC/COO/BSR 格式
 - Ampere 起支持结构化稀疏(2:4 sparsity)加速
 
+新版 cuSPARSE 统一成了泛型 API,调用是两段式的——先问要多大缓冲区,再执行:
+
+```cpp
+cusparseSpMatDescr_t matA;  cusparseDnMatDescr_t matB, matC;
+cusparseCreateCsr(&matA, rows, cols, nnz,
+                  d_offsets, d_cols, d_vals,
+                  CUSPARSE_INDEX_32I, CUSPARSE_INDEX_32I,
+                  CUSPARSE_INDEX_BASE_ZERO, CUDA_R_32F);
+
+size_t bufSize;
+cusparseSpMM_bufferSize(h, opA, opB, &alpha, matA, matB, &beta, matC,
+                        CUDA_R_32F, CUSPARSE_SPMM_ALG_DEFAULT, &bufSize);
+cudaMalloc(&buf, bufSize);                       // 自己管 workspace
+cusparseSpMM(h, opA, opB, &alpha, matA, matB, &beta, matC,
+             CUDA_R_32F, CUSPARSE_SPMM_ALG_DEFAULT, buf);
+```
+
+**两段式调用是这一类库的通用模式**,cuSolver、cuTENSOR 也一样:库不替你分配显存,workspace 由调用方管理,好处是可以复用同一块缓冲区、避免热路径里 `cudaMalloc`。
+
+**格式选择比算法选择更影响性能。** CSR 适合按行访问的 SpMV/SpMM,COO 适合构造阶段,BSR 在块状稀疏上能用上 Tensor Core。格式转换本身也有开销,所以应该在数据准备阶段就定好格式,而不是每次运算前转一次。
+
+延伸阅读:[cuSPARSE 官方文档](https://docs.nvidia.com/cuda/cusparse/)。
+
 ### 5. cuSolver
 线性代数求解器,分三个子库:
 - **cuSolverDN**:稠密矩阵(LU/QR/SVD/Cholesky)
 - **cuSolverSP**:稀疏直接解法(基于 cuSPARSE)
 - **cuSolverRF**:稀疏矩阵重因子化(适合同一稀疏结构多次求解)
 
+以 LU 分解为例,同样是"问缓冲区 → 执行 → 查状态"三步:
+
+```cpp
+int lwork; cusolverDnSgetrf_bufferSize(h, m, n, dA, lda, &lwork);
+cudaMalloc(&work, lwork * sizeof(float));
+cusolverDnSgetrf(h, m, n, dA, lda, work, dIpiv, dInfo);   // 原地分解
+cusolverDnSgetrs(h, CUBLAS_OP_N, n, nrhs, dA, lda, dIpiv, dB, ldb, dInfo);
+```
+
+**`info` 返回码必须检查。** 它不是通过函数返回值给的,而是写在设备内存里:`info = 0` 正常,`info > 0` 表示第 `info` 个主元为零(矩阵奇异),`info < 0` 表示第 `-info` 个参数非法。忽略它的话,奇异矩阵会悄悄给出垃圾结果。
+
+**分解是原地的**,`dA` 的内容会被覆盖成 L 和 U。需要保留原矩阵就得自己先拷一份。
+
+**同一稀疏结构反复求解用 cuSolverRF。** 符号分析(确定填充模式)的开销往往比数值分解还大,RF 把这步的结果缓存下来复用,这在迭代求解、时间推进类仿真里收益很大。
+
+延伸阅读:[cuSOLVER 官方文档](https://docs.nvidia.com/cuda/cusolver/)。
+
 ### 6. cuRAND
 随机数生成。
 - XORWOW、MRG32k3a、Philox、MTGP32 等多种 RNG
 - Host API(CPU 控制)+ Device API(kernel 内直接生成)
+
+两套 API 的用法完全不同。Host API 一次生成一大片:
+
+```cpp
+curandGenerator_t gen;
+curandCreateGenerator(&gen, CURAND_RNG_PSEUDO_PHILOX4_32_10);
+curandSetPseudoRandomGeneratorSeed(gen, 1234ULL);
+curandGenerateUniform(gen, d_data, n);        // 直接填满设备数组
+```
+
+Device API 则在 kernel 内部逐个取,**每个线程必须持有自己的状态**:
+
+```cpp
+__global__ void mc(float* out, unsigned long seed) {
+    int id = blockIdx.x * blockDim.x + threadIdx.x;
+    curandStatePhilox4_32_10_t st;
+    curand_init(seed, id, 0, &st);            // 第二个参数是 subsequence,必须按线程区分
+    out[id] = curand_uniform(&st);
+}
+```
+
+**`curand_init` 的第二个参数给线程号,不是给种子加偏移。** 所有线程用同一个 seed、不同 subsequence,才能保证序列互不重叠。常见错误是写成 `curand_init(seed + id, 0, 0, &st)`,这样不同线程的序列可能重叠,蒙特卡洛结果会有偏。
+
+**Philox 比 XORWOW 更适合大规模并行**:它是基于计数器的,`curand_init` 几乎不花时间;XORWOW 的初始化要跑一段预热,线程多时开销明显。
+
+延伸阅读:[cuRAND 官方文档](https://docs.nvidia.com/cuda/curand/)。
 
 ### 7. cuTENSOR
 通用张量收缩库(爱因斯坦求和)。
@@ -378,8 +949,35 @@ GPU 调试器,支持在 device kernel 内设断点、查看寄存器/shared mem�
 - 比手写 cuBLAS reshape 更优雅,TensorFlow/PyTorch 后端有使用
 - **cuTENSORMg**:多 GPU 版本
 
+cuTENSOR 用**模式下标**描述运算,和 `einsum` 是一个思路。比如 `C[m,n] = Σ_k A[m,k] · B[k,n]`:
+
+```cpp
+std::vector<int32_t> modeA{'m','k'}, modeB{'k','n'}, modeC{'m','n'};
+// 流程:创建张量描述符 → 创建 contraction 描述 → 查询并选 plan → 执行
+```
+
+重复出现在输入、但不出现在输出的下标(这里的 `k`)就是被收缩掉的维度。这个表示法的价值在于**任意维度、任意顺序都能直接写出来**:`A[b,h,s,d] × B[b,h,d,t] → C[b,h,s,t]` 这种注意力里的批量矩阵乘,用 cuBLAS 需要先 reshape、permute、再调 strided batched GEMM,用 cuTENSOR 只要写对下标。
+
+**plan 要缓存。** 它的算法选择阶段开销不小,官方提供 plan cache 机制;形状固定的场景应当建一次反复用。
+
+延伸阅读:[cuTENSOR 官方文档](https://docs.nvidia.com/cuda/cutensor/)。
+
 ### 8. cuSPARSELt
 结构化稀疏(2:4 sparsity)专用加速库,Ampere/Hopper 上 SpMM 吞吐是稠密的 2×。
+
+用法是固定的三步——**剪枝、压缩、计算**:
+
+```cpp
+cusparseLtSpMMAPrune(&handle, &matmul, dA, dA_pruned, CUSPARSELT_PRUNE_SPMMA_TILE, stream);
+cusparseLtSpMMACompress(&handle, &plan, dA_pruned, dA_compressed, dA_buffer, stream);
+cusparseLtMatmul(&handle, &plan, &alpha, dA_compressed, dB, &beta, dC, dD, workspace, &stream, 1);
+```
+
+**2:4 的含义是每连续 4 个权重里必须有 2 个为零**,这是硬件写死的模式,不是任意稀疏度。所以它不能直接用在训练好的稠密模型上——剪完精度通常会掉,需要按 2:4 约束重新微调。NVIDIA 给的流程是"稠密训练 → 2:4 剪枝 → 微调恢复精度"。
+
+**2× 是 Tensor Core 的理论吞吐比,端到端很难拿满。** 实际收益取决于模型里 GEMM 占比、以及压缩后的元数据访存开销。上线前必须同时验精度和实测端到端加速,不能只看算子基准。
+
+延伸阅读:[cuSPARSELt 官方文档](https://docs.nvidia.com/cuda/cusparselt/)。
 
 ---
 
@@ -391,11 +989,68 @@ GPU 调试器,支持在 device kernel 内设断点、查看寄存器/shared mem�
 - 后端可切换(CUDA/TBB/OpenMP),与 STL 无缝互操作
 - 现随 CCCL(CUDA Core Compute Libraries)维护
 
+```cpp
+#include <thrust/device_vector.h>
+#include <thrust/sort.h>
+#include <thrust/reduce.h>
+
+thrust::device_vector<float> d(h.begin(), h.end());   // host→device 拷贝就一行
+thrust::sort(d.begin(), d.end());
+float total = thrust::reduce(d.begin(), d.end(), 0.0f);
+```
+
+**写起来像 STL,代价是隐式同步。** `thrust::reduce` 返回的是 host 上的值,意味着内部有一次设备同步;`device_vector` 的构造和析构则隐含 `cudaMalloc`/`cudaFree`。这些放在热循环里就是前面说的慢路径。要避免可以指定执行策略并显式给流:
+
+```cpp
+thrust::sort(thrust::cuda::par_nosync.on(stream), ptr, ptr + n);
+```
+
+**能和裸指针互操作**,不必为了用 Thrust 就改数据结构:
+
+```cpp
+thrust::device_ptr<float> p(raw_ptr);          // 裸指针包一层
+thrust::sort(p, p + n);
+```
+
+定位上,Thrust 适合"几行搞定一个标准操作"的场合,追求极致性能时换 CUB。
+
+延伸阅读:[CCCL 文档](https://nvidia.github.io/cccl/)。
+
 ### 2. CUB(CUDA UnBound)
 Block/Warp/Device 级别的 collective primitives,是 Thrust 的底层。
 - `cub::BlockReduce`、`cub::WarpScan`、`cub::DeviceRadixSort`
 - 高性能 kernel 开发者直接用 CUB,比自己写 reduction 快且正确
 - 现随 CCCL 维护(GitHub: nvidia/cccl)
+
+CUB 的特点是**按层级提供原语**,block 级的用法长这样:
+
+```cpp
+#include <cub/cub.cuh>
+
+__global__ void sum_per_block(const float* in, float* out) {
+    using BlockReduce = cub::BlockReduce<float, 256>;
+    __shared__ typename BlockReduce::TempStorage temp;   // 必须给它一块 shared memory
+
+    float val = in[blockIdx.x * 256 + threadIdx.x];
+    float agg = BlockReduce(temp).Sum(val);              // 整个 block 规约成一个值
+    if (threadIdx.x == 0) out[blockIdx.x] = agg;         // 只有 0 号线程拿到结果
+}
+```
+
+两个必须记住的约束。**`TempStorage` 要自己声明**,而且不同 CUB 原语的 TempStorage 如果想复用同一块 shared memory,中间必须插 `__syncthreads()`,否则前一个原语还没读完就被覆盖。**规约结果只在 0 号线程有效**,其他线程拿到的是中间值。
+
+device 级原语则沿用两段式缓冲区模式:
+
+```cpp
+void* d_temp = nullptr; size_t bytes = 0;
+cub::DeviceRadixSort::SortKeys(d_temp, bytes, d_in, d_out, n);   // 第一次只问大小
+cudaMalloc(&d_temp, bytes);
+cub::DeviceRadixSort::SortKeys(d_temp, bytes, d_in, d_out, n);   // 第二次真排
+```
+
+自己手写 block reduction 很容易在 warp 边界、非 2 的幂次长度上出错,CUB 的实现既正确又针对各架构调过,**没有理由自己重写**。
+
+延伸阅读:[CUB 文档](https://nvidia.github.io/cccl/cub/)。
 
 ### 3. CUTLASS(CUDA Templates for Linear Algebra Subroutines)
 GEMM 的模板化实现,可定制 epilogue、tile size、数据类型。
@@ -404,8 +1059,53 @@ GEMM 的模板化实现,可定制 epilogue、tile size、数据类型。
 - TensorRT、vLLM、FlashAttention 等都在 CUTLASS 之上构建
 - GitHub: NVIDIA/cutlass
 
+CUTLASS 3.x 的 GEMM 由一组模板参数拼出来,骨架大致是:
+
+```cpp
+using Gemm = cutlass::gemm::device::GemmUniversalAdapter<
+  cutlass::gemm::kernel::GemmUniversal<
+    Shape<int,int,int>,                 // 问题规模
+    CollectiveMainloop,                 // 主循环:分块、流水级数、用 TMA 还是 cp.async
+    CollectiveEpilogue                  // 尾声:累加、bias、激活、量化缩放
+  >>;
+
+Gemm gemm;
+gemm.initialize(args, workspace);
+gemm.run(stream);
+```
+
+**模板参数就是调优空间。** tile 大小、流水线级数(stage)、warp 排布、数据布局、epilogue 组合,每一项都影响性能,而且最优解随 GPU 架构和矩阵形状变化。所以 CUTLASS 自带一个 profiler 用来扫参数:
+
+```bash
+./cutlass_profiler --operation=gemm --m=4096 --n=4096 --k=4096 --A=f16:row --B=f16:col
+```
+
+**它是取 Hopper 新硬件能力的实际途径。** 前面说过 TMA 和 `wgmma` 在 CUDA C++ 里没有 intrinsic,CUTLASS 把它们封装在 CollectiveMainloop 里——这就是 FlashAttention、vLLM、TensorRT 都建在 CUTLASS 之上的原因。
+
+**代价是编译时间。** 重模板导致单个 kernel 编译几十秒很常见,实例化多个配置时编译时间以分钟计,CI 里要特别注意。
+
+延伸阅读:[CUTLASS 仓库与文档](https://github.com/NVIDIA/cutlass)。
+
 ### 4. CuTe(CUTLASS 3.x 子库)
 描述 tensor layout 和 tiling 的元编程框架,不是独立库,是 CUTLASS 3.x 的核心抽象层。可单独 include 用于自定义 kernel。
+
+CuTe 的核心概念只有一个:**Layout = Shape + Stride**,用它把"逻辑坐标 → 内存偏移"这件事变成可计算、可组合的代数对象。
+
+```cpp
+using namespace cute;
+
+auto layout = make_layout(make_shape(Int<8>{}, Int<4>{}),
+                          make_stride(Int<4>{}, Int<1>{}));   // 8×4 行主序
+print_layout(layout);        // 直接打印出坐标到偏移的映射表
+
+auto tiled = tiled_divide(layout, make_shape(Int<4>{}, Int<2>{}));  // 切块
+```
+
+价值在于**把索引计算从手写算术变成布局运算**。手写 kernel 做 shared memory 的 swizzle、线程到数据的映射时,最容易出错的就是那一堆 `tid / 32 * stride + ...`;CuTe 让这些变成 layout 的组合与除法,编译期就能 `print` 出来核对。
+
+它可以脱离 CUTLASS 的 GEMM 单独使用,只 include CuTe 头文件来写自定义 kernel——Hopper 上想手工用 TMA 的人通常都是这么做的。
+
+延伸阅读:[CuTe 官方教程](https://github.com/NVIDIA/cutlass/blob/main/media/docs/cpp/cute/00_quickstart.md)。
 
 ---
 
@@ -418,6 +1118,24 @@ NVIDIA 的推理优化引擎。
 - 支持 FP32/FP16/INT8/FP8 量化,Sparsity 加速
 - **TensorRT-LLM**:专为 LLM 推理设计,内置 PagedAttention、TP/PP 并行、inflight batching
 
+使用流程是"离线构建 engine,在线只做推理":
+
+```bash
+trtexec --onnx=model.onnx --saveEngine=model.plan \
+        --fp16 --builderOptimizationLevel=3 \
+        --minShapes=input:1x3x224x224 \
+        --optShapes=input:8x3x224x224 \
+        --maxShapes=input:32x3x224x224
+```
+
+**engine 文件和硬件强绑定。** 它里面存的是为具体 GPU 型号、具体 TensorRT 版本选好的 kernel,换卡或升级 TensorRT 都必须重新构建。把 `.plan` 当成可分发产物是常见的误用——它更像编译缓存,不是模型格式。
+
+**动态 shape 要靠 optimization profile 显式声明。** 上面三个 `*Shapes` 参数就是在定义范围,TensorRT 会针对 `optShapes` 那一档调优。实际请求超出 `maxShapes` 会直接失败,而贴着 `minShapes` 跑则拿不到最优性能。
+
+**INT8 需要校准数据。** FP16 基本是开关式的,INT8 则要跑一遍校准集统计激活值分布(或者使用 QAT 训练出来的量化模型),否则精度会明显下滑。
+
+延伸阅读:[TensorRT 官方文档](https://docs.nvidia.com/deeplearning/tensorrt/)。
+
 ### 2. cuDNN(已在数学库中提及)
 AI 框架(PyTorch/TF/JAX)的算子底层。
 
@@ -427,10 +1145,48 @@ AI 框架(PyTorch/TF/JAX)的算子底层。
 - 自动选通信路径:NVLink(机内)> NVSwitch(NVLink fabric)> InfiniBand RDMA > PCIe
 - DDP(PyTorch DistributedDataParallel)、Megatron-LM、DeepSpeed 的通信底层
 
+```cpp
+ncclComm_t comm;
+ncclCommInitRank(&comm, nranks, uniqueId, rank);          // 每个进程一个 rank
+ncclAllReduce(sendbuf, recvbuf, count, ncclFloat, ncclSum, comm, stream);
+cudaStreamSynchronize(stream);                            // NCCL 调用是异步的,挂在流上
+```
+
+**NCCL 操作是流上的异步操作**,提交后立刻返回,真正完成要靠流同步。这也意味着通信可以和计算重叠——把通信放在独立的流上,是数据并行训练里掩盖通信开销的标准做法。
+
+**所有 rank 必须以相同顺序调用相同的集合操作**,否则会死锁。实际排查时最常见的现象就是训练卡住不动:某个 rank 走了不同的分支(比如按条件跳过了一次 AllReduce),其余 rank 永远等不到它。
+
+调试用这两个环境变量:
+
+```bash
+export NCCL_DEBUG=INFO          # 打印拓扑探测结果与实际选用的通道
+export NCCL_DEBUG_SUBSYS=ALL
+```
+
+`NCCL_DEBUG=INFO` 的输出会明确写出用的是 NVLink 还是 PCIe、是否走了 IB——**怀疑多卡通信慢时,第一件事就是看这个,确认它没有退化到 PCIe 或主机内存中转**。
+
+延伸阅读:[NCCL 官方文档](https://docs.nvidia.com/deeplearning/nccl/)。
+
 ### 4. NVSHMEM
 基于 OpenSHMEM 的 GPU 间 PGAS(分区全局地址空间)通信。
 - 允许 device kernel 直接 `nvshmem_put`/`nvshmem_get` 到其他 GPU 内存
 - 适合细粒度、不规则的 GPU-to-GPU 通信模式(如稀疏通信)
+
+它和 NCCL 的根本区别是**通信由 kernel 内部发起**,而不是由 host 提交集合操作:
+
+```cpp
+__global__ void exchange(float* local, float* remote_sym, int peer) {
+    int i = threadIdx.x;
+    nvshmem_float_p(remote_sym + i, local[i], peer);   // 直接写对端 GPU 的内存
+    nvshmem_quiet();                                   // 确保写入对对方可见
+}
+```
+
+用于通信的内存必须由 `nvshmem_malloc` 分配——这类内存在所有 PE(processing element)上具有**对称地址**,所以一个 rank 可以用自己的指针算出对端的地址。
+
+**适用场景很窄但很关键**:MoE 的专家路由、图神经网络的邻居聚合这类"谁跟谁通信在运行时才知道"的模式。用 NCCL 表达它们需要先算出完整的通信矩阵再做 AllToAll,而 NVSHMEM 可以在 kernel 里边算边发,把通信藏进计算。代价是编程复杂度高得多,且需要显式管理同步与可见性。
+
+延伸阅读:[NVSHMEM 官方文档](https://docs.nvidia.com/nvshmem/)。
 
 ### 5. Triton Inference Server(Triton)
 生产级模型推理服务框架。
@@ -438,10 +1194,53 @@ AI 框架(PyTorch/TF/JAX)的算子底层。
 - gRPC/HTTP 接口,动态 batching,模型集成(ensemble)
 - 配套 Perf Analyzer 做性能基准测试
 
+它靠目录结构和配置文件组织模型,不需要写服务代码:
+
+```
+model_repository/
+└── resnet50/
+    ├── config.pbtxt
+    └── 1/
+        └── model.plan
+```
+
+```protobuf
+# config.pbtxt
+platform: "tensorrt_plan"
+max_batch_size: 32
+dynamic_batching {
+  max_queue_delay_microseconds: 1000      # 最多等 1ms 凑批
+}
+instance_group [{ count: 2, kind: KIND_GPU }]   # 同一张卡上起 2 个实例
+```
+
+**动态批处理是吞吐的主要来源。** `max_queue_delay` 是典型的延迟换吞吐:等得越久凑的批越大、GPU 利用率越高,但单请求延迟上升。这个值要按业务的 P99 延迟预算来定。
+
+**多实例解决的是另一个问题。** 单个实例在做前后处理、等待拷贝时 GPU 是闲的,同卡起多个实例可以把这些空隙填上。但实例数乘以显存占用,要先确认显存放得下。
+
+**注意和写 kernel 的 Triton 没有任何关系**,只是重名。
+
+延伸阅读:[Triton Inference Server 官方文档](https://docs.nvidia.com/deeplearning/triton-inference-server/)。
+
 ### 6. TransformerEngine
 针对 Transformer 的混合精度训练库(FP8 on Hopper)。
 - 提供 `te.Linear`、`te.LayerNorm`、`te.MultiheadAttention` 等 FP8 感知模块
 - 与 Megatron-LM、NeMo 深度集成
+
+```python
+import transformer_engine.pytorch as te
+
+model = te.Linear(hidden, 4 * hidden, bias=True)
+
+with te.fp8_autocast(enabled=True, fp8_recipe=recipe):
+    out = model(x)          # 内部以 FP8 计算,外部仍是 BF16/FP16 张量
+```
+
+**FP8 真正难的不是算,是缩放。** FP8 的动态范围很窄(E4M3 的尾数只有 3 位),直接存激活值会大面积溢出或下溢。TransformerEngine 的做法是为每个张量维护一个缩放因子,并按历史最大值滚动更新(delayed scaling)——`fp8_recipe` 配的就是这套策略的窗口长度和更新方式。自己用 FP8 而不借助这类库,99% 的工作量会花在调缩放上。
+
+**不是所有层都该用 FP8。** 库默认只对 GEMM 密集的线性层启用,LayerNorm、Softmax 这类对数值敏感的仍用高精度。这个取舍是经验性的,改动它需要实测收敛曲线。
+
+延伸阅读:[TransformerEngine 文档](https://docs.nvidia.com/deeplearning/transformer-engine/)。
 
 ---
 
@@ -451,20 +1250,71 @@ AI 框架(PyTorch/TF/JAX)的算子底层。
 代数多重网格求解器,用于 CFD/FEA 中大规模稀疏线性系统。
 - OpenFOAM、ANSYS Fluent 等 CFD 软件的 GPU 加速后端
 
+它解决的是**迭代法在大规模问题上收敛变慢**这件事。共轭梯度这类方法的迭代次数随网格规模增长,多重网格通过在粗网格上快速消除低频误差、细网格上消除高频误差,把收敛次数压到几乎与规模无关。
+
+用法上它是个配置驱动的求解器:给出 CSR 格式的矩阵和右端项,再用 JSON 描述求解器配置(多重网格层数、光滑器类型、收敛阈值),调用 `AMGX_solver_solve` 即可。调参的重心在配置文件而非代码。
+
+**对 CFD/FEA 之外的场景意义有限。** 它假设矩阵来自偏微分方程离散,具有特定的谱性质;拿它解一般稀疏系统往往不如直接法或预条件 CG。
+
+延伸阅读:[AmgX 仓库](https://github.com/NVIDIA/AMGX)。
+
 ### 2. cuQuantum
 量子计算模拟加速库,两个子组件:
 - **cuStateVec**:状态向量模拟(全振幅量子电路模拟)
 - **cuTensorNet**:张量网络收缩(适合更大量子比特数,近似模拟)
 - Qiskit Aer、PennyLane GPU 后端基于此
 
+两个子组件的分界线是**量子比特数**:
+
+| | cuStateVec | cuTensorNet |
+|---|-----------|-------------|
+| 原理 | 显式存储全部 2ⁿ 个振幅 | 把电路表示成张量网络再收缩 |
+| 显存 | 随比特数指数增长 | 取决于电路的纠缠结构 |
+| 适用 | 约 30 多比特以内,任意电路 | 更多比特,但要求电路纠缠度不高 |
+
+**显存墙是硬的。** 单精度复数每个振幅 8 字节,30 比特就要 8GB,每多一个比特翻一倍——这就是为什么 40 比特以上的全振幅模拟需要多节点,以及为什么张量网络路线存在。
+
+实际使用基本都通过 Qiskit 或 PennyLane 的 GPU 后端,很少直接写它的 C API。
+
+延伸阅读:[cuQuantum 官方文档](https://docs.nvidia.com/cuda/cuquantum/)。
+
 ### 3. HPC-X / OpenMPI GPU-Aware
 MPI 实现,支持 GPU buffer 直接作为 MPI send/recv 缓冲区(需 GPUDirect RDMA)。
+
+所谓 GPU-aware,就是**可以直接把设备指针传给 MPI**:
+
+```c
+float* d_buf;  cudaMalloc(&d_buf, n * sizeof(float));
+MPI_Allreduce(MPI_IN_PLACE, d_buf, n, MPI_FLOAT, MPI_SUM, MPI_COMM_WORLD);
+```
+
+不支持的实现会直接段错误,因为它把设备指针当主机指针解引用了。支持的实现则会走 GPUDirect RDMA,让网卡直接读写显存,省掉"显存→主机内存→网卡"这两次拷贝。
+
+验证当前 MPI 是否支持:
+
+```bash
+ompi_info --parsable --all | grep mpi_built_with_cuda_support
+```
+
+**HPC 场景用 MPI,AI 训练用 NCCL。** 两者不是替代关系:MPI 擅长点对点和复杂通信模式、生态成熟;NCCL 的集合通信针对 GPU 拓扑做过深度优化,AllReduce 性能通常更好。混用时要注意它们可能争抢同一块网卡资源。
 
 ### 4. NVPL(NVIDIA Performance Libraries)
 针对 Grace(ARM)CPU 的性能库套件,包含 BLAS/LAPACK/FFT/SPARSE,与 CUDA 生态配合用于 Grace-Hopper 超级芯片。
 
+**要点是它跑在 CPU 上,不是 GPU 上。** 名字里的 NVIDIA 容易让人误以为是 CUDA 库,实际它对标的是 Intel MKL 和 OpenBLAS——只不过目标平台是 Grace 这类 Arm 服务器 CPU。
+
+它的用武之地在 Grace-Hopper 这种 CPU-GPU 紧耦合的机型上:数据经 NVLink-C2C 以 900GB/s 相连且保持一致性,于是"小规模或串行的部分交给 CPU、大规模并行的交给 GPU"变得现实,不必为了避免拷贝而把所有计算都塞进 GPU。这时 CPU 侧的数学库性能就直接影响端到端表现。
+
+延伸阅读:[NVPL 官方文档](https://docs.nvidia.com/nvpl/)。
+
 ### 5. cuDSS(CUDA Direct Sparse Solver)
 直接稀疏求解器,2023 年推出,补充 cuSolver 在大规模稀疏直接法上的能力。
+
+直接法与迭代法的取舍是这样的:**直接法(分解 + 回代)给出精确解、不需要调预条件子,但分解过程会产生填充(fill-in),内存和计算量可能远超原矩阵的非零元数;迭代法内存可控,但收敛性依赖矩阵性质和预条件子,病态问题上可能根本不收敛。**
+
+cuDSS 的典型价值场景是**同一个矩阵结构、多个右端项**:符号分析和数值分解只做一次,之后每个右端项只需一次回代。电路仿真、结构力学里的多工况分析都是这种形态,用迭代法则每个右端项都要重新迭代一遍。
+
+延伸阅读:[cuDSS 官方文档](https://docs.nvidia.com/cuda/cudss/)。
 
 ---
 
@@ -475,9 +1325,34 @@ MPI 实现,支持 GPU buffer 直接作为 MPI send/recv 缓冲区(需 GPUDirect 
 - 色彩空间转换、几何变换、滤波、形态学操作、统计
 - 对标 OpenCV,但更底层、性能更高
 
+```cpp
+NppiSize roi = {width, height};
+nppiResize_8u_C3R(src, srcStep, srcSize, srcRoi,
+                  dst, dstStep, dstSize, dstRoi, NPPI_INTER_LINEAR);
+```
+
+函数命名有严格规则,读懂了就能自己查:`nppi` 是图像类(`npps` 是信号类),`_8u` 是数据类型(8 位无符号),`_C3` 是 3 通道,`R` 表示支持 ROI。所以 `nppiResize_8u_C3R` = 图像缩放、8 位、3 通道、带 ROI。
+
+**和 OpenCV 的真实分工**:OpenCV 的 `cv::cuda` 模块很多实现就是在调 NPP。直接用 NPP 的理由通常只有两个——不想引入 OpenCV 依赖,或者需要在自己的 stream 上精确控制执行顺序(NPP 支持 `nppSetStream`)。否则 OpenCV 的接口友好得多。
+
+延伸阅读:[NPP 官方文档](https://docs.nvidia.com/cuda/npp/)。
+
 ### 2. nvJPEG / nvJPEG2000
 JPEG/JPEG2000 的 GPU 加速编解码。
 - 训练数据 pipeline 的解码瓶颈常用此优化
+
+**它要解决的是一个真实瓶颈**:视觉模型训练时,CPU 解码 JPEG 往往比 GPU 前向还慢,GPU 大半时间在等数据。把解码搬到 GPU 上,ImageNet 这类数据集的吞吐能提升数倍。
+
+批量解码是用它的正确姿势——逐张解码拿不到并行度:
+
+```cpp
+nvjpegDecodeBatchedInitialize(handle, state, batch_size, 1, NVJPEG_OUTPUT_RGB);
+nvjpegDecodeBatched(handle, state, data_ptrs, lengths, outputs, stream);
+```
+
+实际工程里很少直接用它,而是通过 **DALI**(NVIDIA Data Loading Library)——DALI 把解码、缩放、归一化、增强串成 GPU 上的流水线,内部调的就是 nvJPEG 和 NPP,并且能直接对接 PyTorch 的 DataLoader。自己从 nvJPEG 搭一套等于重写 DALI。
+
+延伸阅读:[nvJPEG 官方文档](https://docs.nvidia.com/cuda/nvjpeg/)。
 
 ### 3. Video Codec SDK(NVENC / NVDEC)
 硬件视频编解码。
@@ -485,18 +1360,77 @@ JPEG/JPEG2000 的 GPU 加速编解码。
 - NVDEC:解码,支持 4K/8K
 - FFmpeg GPU 加速后端基于此
 
+最常用的形态其实是 FFmpeg 命令行:
+
+```bash
+ffmpeg -hwaccel cuda -hwaccel_output_format cuda \
+       -i input.mp4 -c:v h264_nvenc -preset p4 -tune hq output.mp4
+```
+
+`-hwaccel_output_format cuda` 这个参数是关键:**加了它,解码结果留在显存里直接送去编码,全程不下主机内存**;不加的话每帧都要显存↔主机来回拷,转码速度可能只有前者的几分之一。
+
+两个硬件层面的事实。**编解码用的是独立硬件单元,不占 SM**,所以视频解码可以和模型推理真正并行,这是视频分析流水线的基础。但**消费级显卡有并发编码会话数限制**(常见是 3 到 5 路),数据中心卡才解除这个限制——拿游戏卡搭转码服务会撞上这堵墙。
+
+延伸阅读:[Video Codec SDK](https://developer.nvidia.com/video-codec-sdk)。
+
 ### 4. VPI(Vision Programming Interface)
 计算机视觉算法库,统一 CPU/GPU/NVDLA 后端。
 - 多目标追踪、光流(TVL1/Farneback)、特征检测、stereo disparity
 - 主要面向 Jetson 嵌入式平台
+
+VPI 的卖点是**同一份代码切换后端**:
+
+```cpp
+vpiStreamCreate(VPI_BACKEND_CUDA | VPI_BACKEND_PVA, &stream);
+vpiSubmitGaussianFilter(stream, VPI_BACKEND_PVA, input, output, 5, 5, 1.7, VPI_BORDER_ZERO);
+```
+
+把 `VPI_BACKEND_PVA` 换成 `VPI_BACKEND_CUDA` 或 `VPI_BACKEND_CPU`,算法逻辑不用改。这在 Jetson 上有实际意义:PVA(可编程视觉加速器)和 VIC 是独立的硬件单元,把滤波、光流这类固定算法卸载到它们上面,能把 GPU 完整留给神经网络推理。
+
+**在数据中心 GPU 上意义不大**,因为那里只有 CUDA 后端可用,等于退化成一个普通视觉库。它的定位就是嵌入式与机器人。
+
+延伸阅读:[VPI 官方文档](https://docs.nvidia.com/vpi/)。
 
 ### 5. OptiX
 光线追踪 SDK。
 - 基于 NVIDIA RT Core(Turing+)的 BVH 加速光线遍历
 - 用于离线渲染(Blender Cycles GPU)、科学可视化
 
+OptiX 的编程模型和 CUDA 不同:你不写"遍历光线"的循环,而是**提供一组回调式的着色程序**,由硬件和 SDK 驱动整个遍历过程。
+
+| 程序类型 | 何时被调用 |
+|---------|-----------|
+| Ray Generation | 为每个像素/样本发射光线 |
+| Intersection | 判断光线与自定义图元是否相交 |
+| Any Hit | 命中任意一个物体时(用于透明、剔除) |
+| Closest Hit | 确定最近命中点后着色 |
+| Miss | 光线什么都没打中 |
+
+这种结构的原因是**遍历加速结构(BVH)这一步跑在 RT Core 上**,不是 SM 上,所以必须由硬件调度你的着色程序,而不是反过来。
+
+**除了渲染还有一类用法常被忽略**:任何"查询几何关系"的问题都能映射成光线求交——碰撞检测、点云最近邻、可见性判断、粒子-网格耦合。把这些问题写成 OptiX 程序,等于白捡 RT Core 这块平时闲置的硬件。
+
+延伸阅读:[OptiX 官方文档](https://raytracing-docs.nvidia.com/optix8/index.html)。
+
 ### 6. CUDA-X Rendering(EGL / OpenGL / Vulkan 互操作)
 CUDA 与图形 API 的 interop,共享 GPU buffer,零拷贝。
+
+模式是固定的三步——**注册、映射、用完解映射**:
+
+```cpp
+cudaGraphicsGLRegisterBuffer(&res, glBuffer, cudaGraphicsMapFlagsWriteDiscard);
+cudaGraphicsMapResources(1, &res, stream);
+void* ptr; size_t size;
+cudaGraphicsResourceGetMappedPointer(&ptr, &size, res);   // 拿到可在 kernel 里用的指针
+// ... 启动 kernel 写这块 buffer ...
+cudaGraphicsUnmapResources(1, &res, stream);              // 还给 OpenGL 去渲染
+```
+
+**映射期间图形 API 不能碰这块资源**,反之亦然,所有权必须显式交接——这是 interop 最容易出错的地方,忘记 unmap 会导致渲染读到不完整的数据。
+
+典型用途是实时可视化:仿真结果算在显存里,直接被 OpenGL/Vulkan 拿去渲染,不经过主机内存。Vulkan 侧则走 `cudaImportExternalMemory` 这套外部内存接口,比 OpenGL 的注册方式更通用,也是跨进程共享显存的途径。
+
+延伸阅读:[CUDA C++ Programming Guide — Graphics Interoperability](https://docs.nvidia.com/cuda/cuda-c-programming-guide/index.html#graphics-interoperability)。
 
 ---
 
@@ -507,29 +1441,161 @@ CUDA 与图形 API 的 interop,共享 GPU buffer,零拷贝。
 - 按需迁移(page fault 驱动),开发方便但性能不可预测
 - Hopper 上支持 `cudaMemAdvise` 预取策略优化
 
+```cpp
+float* data;
+cudaMallocManaged(&data, n * sizeof(float));
+for (int i = 0; i < n; ++i) data[i] = i;      // CPU 直接写,不需要 cudaMemcpy
+kernel<<<grid, block>>>(data, n);              // GPU 直接读,同一个指针
+cudaDeviceSynchronize();
+printf("%f\n", data[0]);                      // CPU 再直接读
+```
+
+**方便的代价是页错误。** 第一次 GPU 访问某页时会触发 fault,驱动把该页从主机迁移过来,这个过程是同步的、以 4KB 或 2MB 为粒度。访问模式不规则时,一次 kernel 可能触发成千上万次迁移,性能比显式 `cudaMemcpy` 差一个数量级,而且**慢得不稳定**——同样的代码换个访问顺序性能就变了。
+
+所以生产代码用它时必须加提示:
+
+```cpp
+cudaMemAdvise(data, bytes, cudaMemAdviseSetPreferredLocation, device);
+cudaMemPrefetchAsync(data, bytes, device, stream);   // 提前整块搬过去,避免运行时 fault
+```
+
+**真正适合它的场景有两类**:一是数据集大于显存、需要自动换页(靠它比手写分块简单得多);二是指针结构复杂、手工深拷贝成本高(链表、树)。常规的"算完一批搬一批"仍应老老实实用显式拷贝。
+
+延伸阅读:NVIDIA 官方博客 [Unified Memory for CUDA Beginners](https://developer.nvidia.com/blog/unified-memory-cuda-beginners/)。
+
 ### 2. CUDA Streams
 异步执行队列,实现 kernel + memcpy overlap。
 - `cudaStreamCreate`、`cudaStreamSynchronize`
 - 多 stream 并发执行需满足依赖无关性
 
+典型的三段流水:把数据分块,让第 N 块的计算和第 N+1 块的拷贝重叠。
+
+```cpp
+for (int i = 0; i < nchunks; ++i) {
+    int s = i % nstreams;
+    cudaMemcpyAsync(d + off, h + off, bytes, cudaMemcpyHostToDevice, stream[s]);
+    kernel<<<grid, block, 0, stream[s]>>>(d + off, len);
+    cudaMemcpyAsync(h + off, d + off, bytes, cudaMemcpyDeviceToHost, stream[s]);
+}
+cudaDeviceSynchronize();
+```
+
+**重叠的前提是锁页内存。** `cudaMemcpyAsync` 作用在普通 `malloc` 内存上时会退化成同步拷贝——因为可分页内存随时可能被操作系统换出,DMA 引擎不敢直接读。必须用 `cudaMallocHost` 或 `cudaHostAlloc` 分配主机缓冲区,这是这段代码能不能真正并行的分水岭。
+
+**默认流有隐式同步语义。** 在默认流上的操作会和其他流互相阻塞(除非编译时加 `--default-stream per-thread`)。所以要并发就显式创建流,不要把任何一段留在默认流里。
+
+**验证重叠有没有发生只能看 timeline。** 用 `nsys profile` 抓一段,在 Nsight Systems 里看拷贝和计算的条带是否错开——猜是猜不出来的,很多"写了多流但没快"的案例都是重叠压根没发生。
+
+延伸阅读:[CUDA C++ Programming Guide — Asynchronous Concurrent Execution](https://docs.nvidia.com/cuda/cuda-c-programming-guide/index.html#asynchronous-concurrent-execution)。
+
 ### 3. CUDA Events
 精确 GPU 计时和 stream 间同步点。
 - `cudaEventRecord` / `cudaEventSynchronize` / `cudaEventElapsedTime`
+
+```cpp
+cudaEvent_t beg, end;
+cudaEventCreate(&beg); cudaEventCreate(&end);
+
+cudaEventRecord(beg, stream);
+kernel<<<grid, block, 0, stream>>>(...);
+cudaEventRecord(end, stream);
+cudaEventSynchronize(end);                     // 等到 end 这个点真的执行到
+
+float ms; cudaEventElapsedTime(&ms, beg, end); // 毫秒,精度约 0.5 微秒
+```
+
+**这是给 GPU 计时的唯一正确方式。** 用 CPU 的 `chrono` 去量,量到的是"提交命令花了多久",因为 kernel 启动是异步的,返回时 GPU 可能还没开始跑。Event 是插在 GPU 命令流里的时间戳,记录的是设备上的真实时刻。
+
+**计时必须跳过第一次迭代。** 前面讲过,首次调用会触发 context 创建和模块加载;此外 GPU 还有时钟爬升过程。正确的测法是 warmup 几十次、再测几十次取平均或中位数。
+
+Event 的另一个用途是**跨流依赖**,比同步整个设备精细得多:
+
+```cpp
+cudaEventRecord(evt, stream1);
+cudaStreamWaitEvent(stream2, evt, 0);   // stream2 等 stream1 到这个点,但 host 不阻塞
+```
+
+延伸阅读:NVIDIA 官方博客 [How to Implement Performance Metrics in CUDA C/C++](https://developer.nvidia.com/blog/how-implement-performance-metrics-cuda-cc/)。
 
 ### 4. CUDA Graphs
 将一系列 kernel 和 memcpy 记录为 DAG,一次性 launch,消除 CPU launch overhead。
 - 对小 kernel 密集型工作负载(如 LLM decode 阶段)提升显著
 - PyTorch `torch.cuda.CUDAGraph` 封装此功能
 
+录制靠的是"流捕获":把一段流上的操作录下来,而不是真的执行。
+
+```cpp
+cudaStreamBeginCapture(stream, cudaStreamCaptureModeGlobal);
+for (int i = 0; i < 50; ++i) kernel<<<grid, block, 0, stream>>>(...);  // 只录不跑
+cudaStreamEndCapture(stream, &graph);
+
+cudaGraphInstantiate(&exec, graph, nullptr, nullptr, 0);
+for (int step = 0; step < 1000; ++step)
+    cudaGraphLaunch(exec, stream);        // 一次提交整张图
+```
+
+PyTorch 里的对应写法:
+
+```python
+g = torch.cuda.CUDAGraph()
+with torch.cuda.graph(g):
+    static_out = model(static_input)      # 录制
+static_input.copy_(new_data)              # 必须复用同一块输入缓冲区
+g.replay()
+```
+
+**收益来自消除 CPU 提交开销。** 50 个小 kernel 逐个提交,每个几微秒的 CPU 开销累积起来可能比 GPU 执行还久——LLM 解码阶段每步都是这种形态,所以它几乎是必选项。
+
+**两条硬约束。** 一是**张量地址必须固定**:图里记录的是具体显存地址,所以输入输出都得用预分配的静态缓冲区,靠 `copy_` 填数据,不能每步新建张量。二是**捕获期间不能有同步、不能有依赖 CPU 的控制流**:形状必须固定,`if` 不能依赖 GPU 算出来的值。动态 shape 的办法是为每档 shape 各录一张图。
+
+延伸阅读:NVIDIA 官方博客 [Getting Started with CUDA Graphs](https://developer.nvidia.com/blog/cuda-graphs/)。
+
 ### 5. VMM(Virtual Memory Management)
 细粒度虚拟内存管理 API(CUDA 10.2+)。
 - `cuMemCreate` / `cuMemMap`:物理内存分配与虚拟地址映射分离
 - PagedAttention(vLLM)的 GPU KV Cache 内存管理基于此实现
 
+它把 `cudaMalloc` 这一个动作拆成了四步,每一步都可以单独控制:
+
+```cpp
+CUmemGenericAllocationHandle handle;
+cuMemCreate(&handle, size, &prop, 0);          // ① 只要物理显存,不给地址
+CUdeviceptr ptr;
+cuMemAddressReserve(&ptr, size, 0, 0, 0);      // ② 只占虚拟地址区间
+cuMemMap(ptr, size, 0, handle, 0);             // ③ 把物理页映射到这段地址
+cuMemSetAccess(ptr, size, &desc, 1);           // ④ 设置访问权限
+```
+
+**解耦带来的能力是"原地扩容"。** 预留一大段连续虚拟地址,物理页按需挂上去——显存池可以长大而不用搬数据、不用让已有指针失效。PyTorch 的 expandable segments 正是这么实现的。
+
+**vLLM 的 PagedAttention 用它做 KV Cache。** 每个序列的 KV 占用随生成长度增长且不可预测,传统做法要么按最大长度预分配(浪费)、要么反复重分配搬数据(昂贵)。VMM 让它可以像操作系统管理内存页一样,按块挂载物理显存、在序列之间共享与回收。**这是 vLLM 吞吐优势的底层来源之一**,不只是调度算法的功劳。
+
+延伸阅读:NVIDIA 官方博客 [Introducing Low-Level GPU Virtual Memory Management](https://developer.nvidia.com/blog/introducing-low-level-gpu-virtual-memory-management/)。
+
 ### 6. GPUDirect 技术家族
 - **GPUDirect RDMA**:网卡/InfiniBand 直接与 GPU 内存交换数据,绕过 CPU
 - **GPUDirect Storage(GDS)**:NVMe SSD 直接 DMA 到 GPU 内存(`cuFile` API)
 - **GPUDirect Video**:视频帧捕获设备直接送入 GPU
+
+这三者的共同点是**绕开"设备 → 主机内存 → GPU"这条弯路**,让第三方设备直接 DMA 进显存。
+
+GDS 的接口是 `cuFile`,用法接近普通文件读写,只是目标缓冲区在显存:
+
+```cpp
+cuFileHandleRegister(&fh, &descr);
+cuFileBufRegister(d_buf, size, 0);                  // 注册显存缓冲区
+cuFileRead(fh, d_buf, size, file_offset, 0);        // NVMe 直接写进显存
+```
+
+**它们都对环境有硬要求**,不是装个库就能用:GPUDirect RDMA 需要 `nvidia-peermem` 内核模块、网卡与 GPU 挂在同一个 PCIe switch 下最佳;GDS 需要文件系统和存储栈支持、要装 `nvidia-fs`;两者都会被主板的 ACS 设置、跨 NUMA 拓扑削弱甚至禁用。
+
+所以上线前一定要实测验证,不能假设"配了就生效"。GDS 可以用它自带的工具核对:
+
+```bash
+/usr/local/cuda/gds/tools/gdscheck -p     # 检查当前环境是否满足 GDS 条件
+```
+
+延伸阅读:[GPUDirect Storage 官方文档](https://docs.nvidia.com/gpudirect-storage/)。
 
 ---
 
@@ -539,6 +1605,30 @@ CUDA 与图形 API 的 interop,共享 GPU buffer,零拷贝。
 GPU 间高带宽互联。
 - NVLink 4.0(Hopper):单向 900 GB/s(双向 1.8 TB/s,8 卡 NVSwitch fabric)
 - NVSwitch:机箱内全互联交换芯片,所有 GPU 以全带宽通信
+
+判断一台机器的实际拓扑只看这一条命令:
+
+```bash
+$ nvidia-smi topo -m
+        GPU0    GPU1    GPU2    GPU3
+GPU0     X      NV18    NV18    SYS
+GPU1    NV18     X      NV18    SYS
+GPU2    NV18    NV18     X      NV18
+GPU3    SYS     SYS     NV18     X
+```
+
+| 标记 | 含义 | 相对带宽 |
+|------|-----|---------|
+| `NV#` | 经 NVLink 相连,数字是链路条数 | 最高 |
+| `PIX` | 同一个 PCIe switch 下 | 中 |
+| `PXB` | 跨多个 PCIe switch | 较低 |
+| `SYS` | 跨 CPU socket(经 UPI/QPI) | 最低 |
+
+**出现 `SYS` 就要警惕**:这两张卡通信要跨 NUMA 节点,带宽和延迟都是最差一档。排并行组时应当让通信最密集的维度落在 `NV#` 的卡之间,通信稀疏的才放到 `SYS` 上。
+
+NVSwitch 机型(DGX、HGX)上所有卡之间都是全互联,不用操心这件事——这也是它们贵的原因。
+
+延伸阅读:[NVLink 与 NVSwitch 产品页](https://www.nvidia.com/en-us/data-center/nvlink/)。
 
 ### 2. NCCL(已在 AI 生态提及)
 
@@ -551,6 +1641,22 @@ GPU 间高带宽互联。
 - **Sequence Parallelism**:序列维度切分(DeepSpeed Ulysses / Ring Attention)
 - **Expert Parallelism**:MoE 模型的 expert 分布到多卡
 
+这五种策略的**通信量与切分对象完全不同**,选择取决于模型放不放得下,以及机器的互联拓扑:
+
+| 策略 | 切什么 | 每步通信 | 对互联的要求 |
+|------|-------|---------|------------|
+| 数据并行 | 批次 | 梯度 AllReduce(≈ 参数量) | 中,可用梯度累积摊薄 |
+| 张量并行 | 单层的权重矩阵 | 每层两次 AllReduce,频次极高 | **必须 NVLink**,跨机基本不可行 |
+| 流水线并行 | 层 | 相邻 stage 间传激活,量小 | 低,适合跨机 |
+| 序列并行 | 序列维度 | 注意力处的 AllGather / Ring 通信 | 中到高 |
+| 专家并行 | MoE 的专家 | AllToAll 路由 token | 高,且负载不均衡 |
+
+**实际大模型训练是几种叠加的**,常见组合是"机内张量并行 + 机间流水线并行 + 外层数据并行"。这个组合不是随意的,正是按上表的通信要求与拓扑匹配出来的:张量并行通信最密集,关在 NVLink 域内;流水线并行通信最稀疏,放到跨机那一层。
+
+**排布顺序错了性能会差很多。** 把张量并行组跨机器排,每层两次 AllReduce 全走网络,训练速度可能掉到几分之一——这是多机训练最常见的配置错误,而且程序表面上能正常跑,只是慢。
+
+延伸阅读:[Megatron-LM 仓库](https://github.com/NVIDIA/Megatron-LM)。
+
 ---
 
 ## 十一、语言绑定 & 高层框架
@@ -558,12 +1664,77 @@ GPU 间高带宽互联。
 ### 1. PyCUDA
 Python 直接操作 CUDA,`pycuda.driver` 对应 Driver API,`pycuda.compiler` 包装 NVRTC。
 
+```python
+import pycuda.autoinit                      # 这一行替你做了 cuInit 和建 context
+from pycuda.compiler import SourceModule
+import pycuda.driver as cuda, numpy as np
+
+mod = SourceModule(r'''
+__global__ void twice(float* a) { a[threadIdx.x] *= 2; }
+''')
+twice = mod.get_function("twice")
+
+a = np.arange(16, dtype=np.float32)
+d_a = cuda.mem_alloc(a.nbytes)
+cuda.memcpy_htod(d_a, a)
+twice(d_a, block=(16, 1, 1), grid=(1, 1))
+cuda.memcpy_dtoh(a, d_a)
+```
+
+**它是"用 Python 写 host 代码、kernel 仍用 CUDA C"**,设备侧语言没有变。
+
+定位上适合教学和快速实验——想验证一段 kernel 又不想搭 CMake 工程时很顺手。但它不参与任何框架生态,数组还得自己在 numpy 和设备指针之间搬,**日常数值计算用 CuPy 更合适**。
+
+延伸阅读:[PyCUDA 文档](https://documen.tician.de/pycuda/)。
+
 ### 2. Numba CUDA
 Python JIT 编译器,用 `@cuda.jit` 装饰器写 GPU kernel,底层生成 PTX。
+
+```python
+from numba import cuda
+import numpy as np
+
+@cuda.jit
+def add_one(x):
+    i = cuda.grid(1)                 # 等价于 blockIdx.x * blockDim.x + threadIdx.x
+    if i < x.size:                   # 边界判断同样不能省
+        x[i] += 1.0
+
+d = cuda.to_device(np.zeros(1024, dtype=np.float32))
+add_one[(1024 + 127) // 128, 128](d)     # [grid, block](args),对应三尖括号
+print(d.copy_to_host()[:4])
+```
+
+**它是真的在编译,不是解释执行。** Python 函数被降到 LLVM IR,再经 NVVM 生成 PTX——正是前面 NVVM IR 那节说的第三方接入点。`add_one.inspect_asm()` 能直接把 PTX 打印出来。
+
+**代价是只支持 Python 的一个子集。** kernel 里不能用列表、字典、异常,只能用 numba 支持的标量运算与 `cuda.*` 内建。可以用 `cuda.shared.array` 开共享内存、`cuda.syncthreads()` 同步,但更底层的能力(TMA、异步拷贝)一概没有。
+
+**和 Triton 的分界**:Numba 仍是 thread 级思维(自己算索引、自己管同步),只是把语言换成 Python;Triton 换掉的是编程模型本身(block 级)。要极致性能用 Triton,要把现有 numpy 循环快速搬上 GPU 用 Numba。
+
+延伸阅读:[Numba CUDA 文档](https://numba.readthedocs.io/en/stable/cuda/index.html)。
 
 ### 3. CuPy
 NumPy 兼容的 GPU 数组库,底层调 cuBLAS/cuFFT/cuSPARSE。
 - `import cupy as cp`,API 几乎与 NumPy 一致
+
+```python
+import cupy as cp
+
+x = cp.random.rand(4096, 4096, dtype=cp.float32)
+y = x @ x.T                      # 直接落到 cuBLAS
+z = cp.fft.fft2(x)               # 直接落到 cuFFT
+print(cp.asnumpy(y[0, :4]))      # 拿回主机
+```
+
+**迁移成本低到只换 import**,这是它最大的价值。但有两处要注意。
+
+**同步点藏在类型转换里。** `cp.asnumpy()`、`float(arr)`、`print(arr)` 都会触发设备同步,放在循环里会把异步执行的优势抹平。计时也要先 `cp.cuda.Stream.null.synchronize()` 再量,否则量到的只是提交时间。
+
+**显存由它自己的内存池管理。** 和 PyTorch 同进程混用时两个池互不相让,容易一起撞 OOM;必要时可以让 CuPy 改用 PyTorch 的分配器。
+
+它也支持自定义 kernel(`cp.RawKernel` 走 NVRTC、`cp.ElementwiseKernel` 自动生成),不必为一个算子退回 CUDA C++ 工程。
+
+延伸阅读:[CuPy 文档](https://docs.cupy.dev/)。
 
 ### 4. PyTorch
 最主流的深度学习框架,CUDA 集成最深。
@@ -571,8 +1742,46 @@ NumPy 兼容的 GPU 数组库,底层调 cuBLAS/cuFFT/cuSPARSE。
 - `torch.compile`(TorchDynamo + TorchInductor):Python 代码 → Triton kernel JIT
 - `torch.distributed`:封装 NCCL
 
+PyTorch 几乎对本文前面每一层都做了封装,对照看能把整条链路串起来:
+
+| 你写的 | 实际落到 |
+|-------|---------|
+| `torch.matmul` | cuBLAS / cuBLASLt |
+| `nn.Conv2d` | cuDNN(或 CUTLASS 实现) |
+| `F.scaled_dot_product_attention` | cuDNN fused MHA / FlashAttention,按条件自动择一 |
+| `torch.compile` | TorchInductor 生成 **Triton** kernel,再经 NVRTC / ptxas |
+| `tensor.to("cuda")` | `cudaMemcpyAsync` + 缓存分配器 |
+| `dist.all_reduce` | NCCL |
+
+**显存不是直接向驱动要的。** PyTorch 自建缓存分配器:`cudaMalloc` 来的大块显存被切分复用,`del tensor` 只还给池子、不还给驱动。所以 `nvidia-smi` 看到的占用常常远大于 `torch.cuda.memory_allocated()`——这正是前面"慢路径"逻辑的产物。排查 OOM 看这两个:
+
+```python
+print(torch.cuda.memory_summary())                 # 分配器内部状态
+# PYTORCH_CUDA_ALLOC_CONF=expandable_segments:True # 用 VMM 做可扩展段,缓解碎片
+```
+
+**`torch.compile` 是现在最该先试的优化手段。** 它把一串算子融成 Triton kernel,省掉的正是中间那些显存往返,很多场景比手写融合算子更省事、效果也接近。
+
+延伸阅读:[PyTorch CUDA 语义](https://pytorch.org/docs/stable/notes/cuda.html)。
+
 ### 5. JAX
 Google 的函数式 ML 框架,XLA 编译器后端,CUDA 支持通过 XLA+NVPTX。
+
+```python
+import jax, jax.numpy as jnp
+
+@jax.jit                                  # 整个函数编译成一张 XLA 计算图
+def loss(w, x, y):
+    return jnp.mean((x @ w - y) ** 2)
+
+grad = jax.jit(jax.grad(loss))            # 自动微分之后再编译
+```
+
+**和 PyTorch 的根本差别是编译粒度。** PyTorch 默认逐算子执行,`torch.compile` 才做图编译;JAX 是 `jit` 优先,整个函数被追踪成图交给 XLA 做融合、布局选择与内存规划。好处是融合彻底,代价是**形状必须静态**——shape 一变就重新编译,动态长度的负载要靠分档填充回避。
+
+**它最终也落到 PTX。** XLA 的 GPU 后端经 LLVM 的 NVPTX target 生成 PTX,再由 ptxas 编译,和 Numba 殊途同归——这再次说明 PTX 是整个生态真正的汇聚点。
+
+延伸阅读:[JAX 文档](https://jax.readthedocs.io/)。
 
 ### 6. OpenAI Triton(非 Triton Inference Server)
 Python DSL,编写高效 GPU kernel,自动处理 tiling/vectorization。
@@ -716,8 +1925,35 @@ GPU 加速数据科学套件。
 - **cuGraph**:GPU 图分析(PageRank/BFS/社区检测)
 - 底层大量使用 Thrust/CUB/RAFT
 
+```python
+import cudf, cuml
+
+df = cudf.read_parquet("data.parquet")           # 直接解析到显存
+agg = df.groupby("key").agg({"value": "mean"})   # pandas 风格,GPU 执行
+
+km = cuml.KMeans(n_clusters=8).fit(df[["x", "y"]])
+```
+
+**收益集中在"数据量大 + 操作可向量化"的场景**:groupby、join、排序这类在 pandas 上单线程跑的操作,GPU 上能快一到两个数量级。但要注意三件事。
+
+**数据要进得去显存。** 超出显存就得靠 Dask-cuDF 做分区,复杂度立刻上升;几百 MB 的数据则往往加速不明显,因为传输和启动开销摊不掉。
+
+**API 兼容是"几乎",不是"完全"。** 不支持的方法会抛异常而不是静默降级,迁移时要逐个验证。`cudf.pandas` 这个加速器模式可以自动回退到 pandas,是更平滑的迁移路径。
+
+**不要在流水线里反复跨设备。** `to_pandas()` 一次就是一次全量拷贝加同步,整条链路都应该留在 GPU 上才划算。
+
+延伸阅读:[RAPIDS 文档](https://docs.rapids.ai/)。
+
 ### 9. RAFT
 Rapids 的基础机器学习原语库(ANN、距离计算、矩阵操作),供 cuML/cuVS 使用。
+
+它的定位类似"机器学习界的 CUB":提供距离计算、近邻搜索、矩阵分解、随机投影这类被反复用到的底层构件,自己不是面向最终用户的库。
+
+**真正该知道它的理由是向量检索。** RAFT 里的 ANN 实现(IVF-Flat、IVF-PQ、CAGRA)现已独立成 **cuVS**,是 Milvus、FAISS-GPU 等向量数据库的 GPU 后端。其中 CAGRA 是为 GPU 重新设计的图索引算法,在召回率相同的条件下吞吐显著高于把 CPU 的 HNSW 直接搬到 GPU。
+
+所以做 RAG 系统选型时,这一层是实际会碰到的:**选择哪种索引类型,决定了显存占用、构建时间和查询吞吐之间的取舍**。
+
+延伸阅读:[cuVS 文档](https://docs.rapids.ai/api/cuvs/stable/)。
 
 ---
 
@@ -728,7 +1964,33 @@ NVIDIA 官方容器镜像仓库(ngc.nvidia.com)。
 - 提供预装 CUDA/cuDNN/TensorRT/PyTorch/TF 的优化容器
 - 每月更新,是生产部署的推荐起点
 
+```bash
+docker run --gpus all -it --rm \
+  --shm-size=16g --ulimit memlock=-1 \
+  nvcr.io/nvidia/pytorch:24.10-py3
+```
+
+**镜像标签是年月,不是框架版本。** `24.10-py3` 指 2024 年 10 月那一版,里面的 CUDA、cuDNN、NCCL、PyTorch 版本已由 NVIDIA 对齐测试过——自己拼这套版本矩阵是出了名的耗时,这正是用 NGC 的主要理由。
+
+**那两个参数不是可选项。** `--shm-size` 不够会让 PyTorch DataLoader 的多进程通信失败(报 bus error);`memlock` 不解除会让 NCCL 与 GPUDirect RDMA 无法锁页,多卡训练直接起不来。这两个坑几乎人人踩过一次。
+
+延伸阅读:[NGC 容器目录](https://catalog.ngc.nvidia.com/)。
+
 ### 2. NVIDIA Container Toolkit(nvidia-docker)
 使容器内可访问 GPU,`--gpus all` 参数背后的实现。
+
+它做的事是**在容器启动时把宿主机的驱动组件注入进去**:设备节点 `/dev/nvidia*`、用户态库 `libcuda.so` 与 `libnvidia-ml.so`、以及 `nvidia-smi` 这类工具。
+
+这就解释了本文开头那条边界:**镜像里只能装 Toolkit,驱动必须由宿主机提供**。所以容器里 `nvidia-smi` 显示的永远是宿主机的驱动版本,而 `nvcc --version` 显示的才是镜像里的 Toolkit 版本,两者不匹配的报错根源都在这里。
+
+```bash
+nvidia-ctk --version                          # 确认工具链装好
+docker run --rm --gpus all ubuntu nvidia-smi  # 最小验证:能看到卡就说明注入成功
+docker run --gpus '"device=0,1"' ...          # 只暴露指定的卡
+```
+
+**`--gpus` 的隔离不是硬隔离。** 它本质上只是控制注入哪些设备节点,容器内进程仍共享同一块卡的 SM 和显存,彼此会抢资源。要真正隔离得用 MIG 或 vGPU。
+
+延伸阅读:[NVIDIA Container Toolkit 文档](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/)。
 
 ### 3. Triton Inference Server(已提及)
