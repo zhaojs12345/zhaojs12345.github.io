@@ -503,6 +503,21 @@ TMA 和 wgmma 则相反,**基本不出现在手写 CUDA C++ 里**。它们没有
 
 ## 三、编译工具链
 
+#### 导读：编译流程
+
+![NVCC 编译流程：.cu 源代码分为 Host Code 和 Device Code 两路，Host Code 经 X86 汇编生成 Object，Device Code 经 PTX → cubin(SASS) → Fat Binary，两路最终合并成 Object 再链接为 Executable ELF](/assets/chips/nvcc-compilation-flow.svg)
+
+**编译（Compilation）**是把人写的源代码变成机器能执行的二进制的过程。如上图，`nvcc` 把一个 `.cu` 文件拆成两路并行处理：
+
+- **Host Code（蓝色）**：CPU 侧代码，转交系统编译器（g++/clang），走普通的 C++ 编译路径，产出 x86 Object 文件。
+- **Device Code（绿色）**：GPU 侧 kernel，经过 `cicc` → PTX → `ptxas` → cubin(SASS) → Fat Binary 这条链，产出包含 GPU 机器码的 Fat Binary。图中红框标出了 PTX 这一层，因为它是整条链里最关键的中间站：PTX 是与具体硬件无关的虚拟 GPU 汇编，可以在运行时 JIT 编译为任意新架构的 SASS，这正是 CUDA 能跨代兼容的根本原因。
+
+两路产物最后合并成一个 Object，再链接为最终的 Executable ELF。整条编译流水线抽象层次逐步降低：C++ 语义 → 虚拟寄存器的 PTX → 物理寄存器的 SASS，越靠后越贴近硬件，也越难改动。
+
+**反汇编（Disassembly）**是编译的逆向，但只能逆到汇编层：把二进制机器码翻译回人类可读的汇编文本。对 CUDA 来说，就是把 cubin 里的 SASS 机器码还原成带助记符的指令序列。这个过程几乎无损——汇编与机器码之间一一对应，信息没有丢失。
+
+它和**反编译（Decompilation）**不是一回事。反编译要从机器码还原回高层语言（比如 C++），需要重建变量名、控制流、数据类型，信息损失大，GPU 代码更是如此。CUDA 生态里的 `cuobjdump` 和 `nvdisasm` 做的都是**反汇编**，产物是 SASS 汇编文本或 PTX 文本，不是 `.cu` 源代码。反汇编的典型用途：排查 occupancy 瓶颈（数寄存器数量）、验证编译器是否生成了预期的向量化或异步拷贝指令、对比优化前后的指令差异。
+
 ### 1. NVCC
 NVIDIA 的 CUDA 编译器驱动,不是真正的编译器前端。
 - 拆分 host 代码(转给 g++/clang)和 device 代码(转给 `cicc`/`ptxas`)
@@ -1994,3 +2009,94 @@ docker run --gpus '"device=0,1"' ...          # 只暴露指定的卡
 延伸阅读:[NVIDIA Container Toolkit 文档](https://docs.nvidia.com/datacenter/cloud-native/container-toolkit/latest/)。
 
 ### 3. Triton Inference Server(已提及)
+
+## 十三、其他待合入的内容
+
+### JIT（Just-In-Time Compilation，即时编译）
+
+JIT 是"在需要执行的那一刻才做编译"，而不是提前把所有代码都编译好。
+
+**对比三种编译时机：**
+
+| 方式 | 编译时机 | 典型例子 |
+|------|----------|----------|
+| AOT（Ahead-of-Time） | 发布前，开发者机器上 | `nvcc` 编译出可执行文件 |
+| JIT（Just-in-Time） | 运行时，第一次用到时 | PTX → SASS，Python `@jit` |
+| 解释执行 | 每次执行都逐行翻译 | 早期 Python、Shell |
+
+JIT 介于两者之间：代码以某种"半成品"形式分发，到目标机器上运行时才最终编译成机器码。
+
+#### CUDA 里的 JIT 在做什么
+
+CUDA 的 JIT 核心是 **PTX → SASS** 这一步。fatbin 里打包了 PTX（虚拟 GPU 汇编），当程序跑在一张编译时没有对应 SASS 的卡上，驱动会在第一次加载 kernel 时把 PTX 实时编译成那张卡的 SASS：
+
+```
+程序启动
+  → cuModuleLoad 加载 fatbin
+  → 驱动发现没有当前架构的 SASS
+  → libnvidia-ptxjitcompiler.so 把 PTX 编译成 SASS   ← 这就是 JIT
+  → 结果缓存到 ~/.nv/ComputeCache
+  → 后续启动直接用缓存，不再重编
+```
+
+这就是为什么某些程序**第一次运行特别慢**，之后就正常了。
+
+#### 为什么需要 JIT
+
+NVIDIA 每隔几年出一代新架构（Ampere、Hopper、Blackwell……），SASS 指令集每代都变。如果只发 SASS，软件包每出一代新卡就要重新编译发布。有了 PTX，软件包发布时打一份 PTX 兜底，新卡上驱动 JIT 编译，用户不需要等新版软件包。PyTorch 源码里 `TORCH_CUDA_ARCH_LIST="9.0+PTX"` 那个 `+PTX` 就是在加这个兜底的 PTX。
+
+#### CUDA 生态里 JIT 的几个层次
+
+**1. Driver JIT（PTX → SASS）**
+最底层，驱动自动完成，开发者无感知。
+
+**2. NVRTC（NVIDIA Runtime Compilation）**
+TensorRT、Triton、JAX XLA 用这个：在进程里把一段 CUDA C++ 字符串编译成 PTX，再加载执行。好处是可以根据运行时才知道的信息（shape、dtype、tile size）生成定制化 kernel，比预编译的通用 kernel 快很多。
+
+**3. `torch.compile` / Triton**
+PyTorch 2.0 引入，Python 写的算子经 TorchInductor 生成 Triton kernel，再经 NVRTC/ptxas 编译。第一次跑某个 shape 会有编译延迟（warmup），之后缓存复用。
+
+**4. Numba `@cuda.jit`**
+Python 函数经 LLVM NVVM IR → PTX 这条路编译，第一次调用时触发，产物可以用 `.inspect_asm()` 打印出来看。
+
+#### JIT 的代价
+
+- **首次延迟**：第一次执行该 kernel 时需要等编译完成，对延迟敏感的场景（推理服务）要做 warmup。
+- **缓存管理**：缓存占磁盘，换驱动版本后缓存失效需要重建。
+- **调试难度**：出错时调用栈里多了一层编译器，报错信息有时指向 PTX 而非原始代码。
+
+### 各芯片算力数据对比
+
+以下数据来自 FlagGems 实测，单位 TFLOPS（FP 类型）/ TOPS（INT8），显存带宽单位 GB/s。`—` 表示该精度无实测数据。
+
+#### 显存与 Tensor 算力
+
+| 芯片 | 厂商 | 显存(GiB) | 带宽(GB/s) | BF16 | FP16 | FP32 | TF32 | INT8 | FP8 | FP64 |
+|------|------|----------:|----------:|-----:|-----:|-----:|-----:|-----:|----:|-----:|
+| H100 | NVIDIA | 79.1 | 3230.0 | 958.7 | 935.5 | 48.6 | 480.6 | 1908.9 | 1864.8 | 61.8 |
+| H800 | NVIDIA | 79.1 | 3230.0 | 958.7 | 896.8 | 48.6 | 498.4 | 1931.9 | 1778.9 | 1.1 |
+| BW1000 | 海光 | 63.7 | 1529.5 | 473.9 | 472.1 | 60.9 | 236.9 | 947.7 | 477.4 | 30.5 |
+| MTT-S5000 | 摩尔线程 | 79.7 | 1369.1 | 449.3 | 448.3 | 28.5 | 224.1 | 895.3 | 897.5 | 14.2 |
+| C550 | 沐曦 | 63.0 | 1526.3 | 274.0 | 267.4 | 39.7 | 132.5 | 562.2 | — | — |
+| BI-V150 | 天数智芯 | 32.0 | 595.4 | 117.9 | 122.5 | 32.7 | — | 360.4 | 103.4 | — |
+| S60 | 燧原 | 48.0 | 485.6 | 129.8 | 129.8 | 32.7 | — | 259.6 | — | — |
+| PPU-ZW810E | 平头哥 | 95.6 | 2139.1 | 127.7 | 127.9 | 27.3 | 59.8 | 218.2 | — | 6.9 |
+| Ascend 910B4 | 昇腾 | 61.0 | 1257.8 | 33.7 | 33.6 | 20.3 | — | 67.3 | — | — |
+| P800 | 昆仑芯 | 96.0 | 667.6 | 31.0 | 31.0 | — | 31.0 | — | — | — |
+
+#### Vector 算力
+
+| 芯片 | 厂商 | BF16 | FP16 | FP32 | INT8 | FP64 |
+|------|------|-----:|-----:|-----:|-----:|-----:|
+| H100 | NVIDIA | 66.7 | 66.7 | 65.9 | 133.5 | 30.8 |
+| H800 | NVIDIA | 66.7 | 66.7 | 66.4 | 133.5 | 1.1 |
+| BW1000 | 海光 | 7.3 | 30.3 | 15.2 | 15.2 | 15.1 |
+| MTT-S5000 | 摩尔线程 | 19.0 | 19.0 | 17.0 | 12.7 | — |
+| C550 | 沐曦 | 2.8 | 9.1 | 36.0 | 9.1 | 2.3 |
+| BI-V150 | 天数智芯 | 30.8 | 31.3 | 15.3 | 16.0 | — |
+| PPU-ZW810E | 平头哥 | 54.6 | 55.3 | 27.7 | 26.5 | 6.4 |
+| S60 | 燧原 | 1.8 | 1.8 | 2.0 | 1.8 | — |
+| Ascend 910B4 | 昇腾 | 1.7 | 2.1 | 1.7 | 0.6 | — |
+| P800 | 昆仑芯 | 1.2 | 2.4 | 2.5 | 0.1 | — |
+
+> Tensor 算力走矩阵乘加单元（MMA/Tensor Core），适合 GEMM、注意力等密集计算；Vector 算力走 SIMD/向量单元，适合逐元素激活、归一化等操作。两者差距大的芯片（如 H100、BW1000）意味着瓶颈更可能在 Tensor 路径上，Vector 单元相对空闲。
