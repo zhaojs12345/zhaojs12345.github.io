@@ -501,6 +501,34 @@ TMA 和 wgmma 则相反,**基本不出现在手写 CUDA C++ 里**。它们没有
 
 ---
 
+### Cooperative Groups
+
+CUDA 9 引入的编程模型扩展，把同步边界从固定的 block 级推广到灵活的"协作组"抽象，支持 warp、block、grid 乃至多 kernel 范围的同步。
+
+```cpp
+#include <cooperative_groups.h>
+namespace cg = cooperative_groups;
+
+__global__ void kernel(float* data) {
+    auto block  = cg::this_thread_block();   // 等价于传统 __syncthreads()
+    auto warp   = cg::tiled_partition<32>(block);
+    auto tile16 = cg::tiled_partition<16>(block);
+
+    // warp 内规约
+    float val = data[threadIdx.x];
+    for (int offset = warp.size()/2; offset > 0; offset >>= 1)
+        val += warp.shfl_down(val, offset);
+
+    block.sync();   // 显式 block 同步
+}
+```
+
+Grid 级同步需要用 `cudaLaunchCooperativeKernel` 启动，且对 SM 数量有限制（kernel 必须能同时驻留所有 SM）。Persistent Kernel、动态并行、以及第二章 Hopper 节提到的 Thread Block Cluster，底层都依赖 Cooperative Groups 的同步语义。
+
+延伸阅读：[Cooperative Groups 官方文档](https://docs.nvidia.com/cuda/cuda-c-programming-guide/index.html#cooperative-groups)。
+
+---
+
 ## 三、编译工具链
 
 #### 导读：编译流程
@@ -791,6 +819,24 @@ cuda-gdb ./app
 
 ---
 
+### 8. NVTX（NVIDIA Tools Extension）
+
+在代码里插入命名区间，让 nsys/ncu 的 timeline 显示自定义标注，是性能分析的标配辅助工具。
+
+```cpp
+#include <nvtx3/nvToolsExt.h>
+
+nvtxRangePush("forward_pass");   // 开始标注
+// ... kernel 调用 ...
+nvtxRangePop();                  // 结束标注
+```
+
+nsys 录制后，timeline 上出现 `forward_pass` 色块，可精确定位每阶段耗时与 GPU 活动的对应关系。PyTorch 的 `torch.cuda.nvtx.range_push` / `range_pop` 是对它的 Python 封装，`torch.profiler` 内部也依赖 NVTX 做层标注。NVTX3 是当前维护版本，header-only，零运行时依赖。
+
+延伸阅读：[NVTX 官方文档](https://nvidia.github.io/NVTX/)。
+
+---
+
 ## 四、核心数学库
 
 ### 1. cuBLAS
@@ -825,6 +871,18 @@ PyTorch 里对应的开关是 `torch.backends.cuda.matmul.allow_tf32`。对精�
 **handle 要复用。** `cublasCreate` 会分配 workspace 并触发初始化,属于慢路径,应该每个线程/每张卡建一次长期持有,不能每次调用都建。
 
 延伸阅读:[cuBLAS 官方文档](https://docs.nvidia.com/cuda/cublas/)。
+
+### 1b. cuBLASLt（cuBLAS Lightweight）
+
+cuBLAS 的轻量化变体，提供更灵活的 GEMM 接口，支持自定义 epilogue（融合 bias、激活函数、量化缩放）、任意 layout 组合以及混合精度（FP16/BF16/INT8/FP8）。
+
+相比 cuBLAS，cuBLASLt 的核心优势是**可组合性**：通过 `cublasLtMatmulDescCreate` 描述运算语义，`cublasLtMatmulPreferenceCreate` 设置约束，`cublasLtMatmulAlgoGetHeuristic` 自动选最优算法。LLM 推理引擎（vLLM、TensorRT-LLM）普遍直接调 cuBLASLt 而非 cuBLAS，原因正是它能在一次 GEMM 调用里融合后处理，减少显存往返。
+
+> 占位：待补充完整 API 示例与 epilogue 配置说明。
+
+延伸阅读：[cuBLASLt 官方文档](https://docs.nvidia.com/cuda/cublas/#using-the-cublaslt-api)。
+
+---
 
 ### 2. cuDNN
 深度学习算子库,最核心的 AI 基础库。
@@ -999,7 +1057,10 @@ cusparseLtMatmul(&handle, &plan, &alpha, dA_compressed, dB, &beta, dC, dD, works
 ## 五、高性能模板库
 
 ### 1. Thrust
+
+Thrust 是一个强大的并行算法和数据结构库。Thrust 提供了一个灵活且高级的 GPU 编程接口，大大提升了开发者的工作效率。使用 Thrust，C++ 开发者只需编写少量代码，就可以执行 GPU 加速的排序、扫描、变换和归约操作，速度比最新的多核 CPU 快数十倍。例如，thrust::sort 算法的排序性能比 STL 和 TBB 快 5 至 100 倍。
 类似 C++ STL 的并行算法库。
+但是相对来说大家会经常用到torch，对THrust的使用已经变得很少了（据说torch的底层还是有用到thrust的）
 - `thrust::sort`、`thrust::reduce`、`thrust::transform`、`thrust::scan`
 - 后端可切换(CUDA/TBB/OpenMP),与 STL 无缝互操作
 - 现随 CCCL(CUDA Core Compute Libraries)维护
@@ -1032,7 +1093,7 @@ thrust::sort(p, p + n);
 延伸阅读:[CCCL 文档](https://nvidia.github.io/cccl/)。
 
 ### 2. CUB(CUDA UnBound)
-Block/Warp/Device 级别的 collective primitives,是 Thrust 的底层。
+Block/Warp/Device 级别的 collective primitives,是 Thrust 的底层。可以提供block、warp级别的接口。手写kernel的开发者会有使用到的
 - `cub::BlockReduce`、`cub::WarpScan`、`cub::DeviceRadixSort`
 - 高性能 kernel 开发者直接用 CUB,比自己写 reduction 快且正确
 - 现随 CCCL 维护(GitHub: nvidia/cccl)
@@ -1067,7 +1128,27 @@ cub::DeviceRadixSort::SortKeys(d_temp, bytes, d_in, d_out, n);   // 第二次真
 
 延伸阅读:[CUB 文档](https://nvidia.github.io/cccl/cub/)。
 
-### 3. CUTLASS(CUDA Templates for Linear Algebra Subroutines)
+### 3b. libcu++（CUDA C++ Standard Library）
+
+CCCL 三件套（Thrust / CUB / libcu++）里的第三个，提供 GPU 侧可用的 C++ 标准库原语：`cuda::atomic`、`cuda::barrier`、`cuda::pipeline` 等。
+
+```cpp
+#include <cuda/atomic>
+
+__global__ void atomic_add(cuda::atomic<int, cuda::thread_scope_device>* counter) {
+    counter->fetch_add(1, cuda::memory_order_relaxed);
+}
+```
+
+`cuda::memory_order` 与 `cuda::thread_scope` 的组合让你能在 warp / block / device / system 四个粒度上精确控制原子操作的可见性范围，比 `atomicAdd` 更安全也更可移植。第二章 Cooperative Groups 节的跨 block 同步，底层依赖的就是 `cuda::barrier`。
+
+> 占位：待补充 pipeline 异步拷贝示例。
+
+延伸阅读：[libcu++ 官方文档](https://nvidia.github.io/cccl/libcudacxx/)。
+
+---
+
+### 3. CUTLASS(CUDA Templates for Linear Algebra Subroutines)(重点了解，重要)
 GEMM 的模板化实现,可定制 epilogue、tile size、数据类型。
 - 覆盖 Volta/Turing/Ampere/Hopper 所有 Tensor Core 变体
 - **CUTLASS 3.x**:引入 CuTe(Cute Tensor)抽象,用 `Layout`/`Tensor` 描述 tiling,大幅简化 Hopper TMA + wgmma 编程
@@ -1150,6 +1231,25 @@ trtexec --onnx=model.onnx --saveEngine=model.plan \
 **INT8 需要校准数据。** FP16 基本是开关式的,INT8 则要跑一遍校准集统计激活值分布(或者使用 QAT 训练出来的量化模型),否则精度会明显下滑。
 
 延伸阅读:[TensorRT 官方文档](https://docs.nvidia.com/deeplearning/tensorrt/)。
+
+### 1b. TensorRT-LLM
+
+NVIDIA 专为大语言模型推理设计的高性能推理库，与通用的 TensorRT 是独立产品。
+
+核心特性：
+- **PagedAttention**：KV cache 分块管理，解决长序列显存碎片问题
+- **FMHA（Fused Multi-Head Attention）**：融合 attention 计算，减少显存往返
+- **Weight-only Quantization**：INT4/INT8 权重量化，推理时动态反量化
+- **In-flight Batching**：请求级动态 batch，提升吞吐
+- **Tensor Parallelism / Pipeline Parallelism**：内置多卡并行支持
+
+底层大量使用 cuBLASLt 和自定义 CUTLASS kernel，是目前生产环境 LLM 推理的主流方案之一，与 vLLM 在架构思路上高度对应但实现路线不同（TensorRT-LLM 偏静态编译图，vLLM 偏动态调度）。
+
+> 占位：待补充 Python API 快速上手示例与与 vLLM 的横向对比。
+
+延伸阅读：[TensorRT-LLM 官方文档](https://nvidia.github.io/TensorRT-LLM/)。
+
+---
 
 ### 2. cuDNN(已在数学库中提及)
 AI 框架(PyTorch/TF/JAX)的算子底层。
@@ -2284,7 +2384,34 @@ bias   = distribute_tensor(torch.randn(4096),       mesh, [Replicate()])
 
 DTensor 是 FSDP2 和 Tensor Parallel 的底层基础，也是将来统一 TP / PP / DP 三维并行的抽象层。
 
-延伸阅读：[PyTorch 分布式文档](https://pytorch.org/docs/stable/distributed.html)。
+延伸阅读：[PyTorch 分布式文档](https://pytorch.org/docs/stable/distributed.html).
+
+
+### DALI（Data Loading Library）
+
+NVIDIA GPU 加速数据预处理管线，解决训练时 CPU 数据 pipeline 成为瓶颈的问题。图像解码、数据增强、格式转换全部在 GPU 上完成，消除 CPU→GPU 拷贝瓶颈。
+
+```python
+from nvidia.dali.pipeline import pipeline_def
+import nvidia.dali.fn as fn
+
+@pipeline_def(batch_size=64, num_threads=4, device_id=0)
+def image_pipeline(file_root):
+    jpegs, labels = fn.readers.file(file_root=file_root)
+    images = fn.decoders.image(jpegs, device='mixed')   # GPU 解码
+    images = fn.random_resized_crop(images, size=224)
+    images = fn.crop_mirror_normalize(images,
+                 mean=[0.485*255, 0.456*255, 0.406*255],
+                 std=[0.229*255, 0.224*255, 0.225*255])
+    return images, labels
+```
+
+与 PyTorch DataLoader 通过 `DALIGenericIterator` 对接，训练代码改动极小。在高分辨率图像、视频场景下提速明显；纯文本/向量场景收益有限。
+
+> 占位：待补充多 GPU 场景下的 shard 配置说明。
+
+延伸阅读：[DALI 官方文档](https://docs.nvidia.com/deeplearning/dali/user-guide/docs/)。
+
 ## 十四、其他待合入的内容
 
 ### JIT（Just-In-Time Compilation，即时编译）
