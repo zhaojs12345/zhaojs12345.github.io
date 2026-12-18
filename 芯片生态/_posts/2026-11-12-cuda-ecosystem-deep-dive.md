@@ -2100,3 +2100,277 @@ Python 函数经 LLVM NVVM IR → PTX 这条路编译，第一次调用时触发
 | P800 | 昆仑芯 | 1.2 | 2.4 | 2.5 | 0.1 | — |
 
 > Tensor 算力走矩阵乘加单元（MMA/Tensor Core），适合 GEMM、注意力等密集计算；Vector 算力走 SIMD/向量单元，适合逐元素激活、归一化等操作。两者差距大的芯片（如 H100、BW1000）意味着瓶颈更可能在 Tensor 路径上，Vector 单元相对空闲。
+
+### vLLM（大模型推理引擎）
+
+vLLM 是目前生产环境最主流的大模型推理框架，核心创新是 **PagedAttention**：借鉴操作系统虚拟内存的分页思路，把 KV Cache 切成固定大小的 block（默认 16 token/block），按需分配，不再预留连续显存。这让并发请求的 KV Cache 可以真正共享物理显存，显存碎片从 60-80% 降到 4% 以下，同等显存能跑的并发量提升数倍。
+
+```
+请求到来 → Scheduler 分配 block table → Worker 执行 attention 时查 block table 映射物理地址
+                                          ↓
+                               block_manager 按需申请 / 释放 block（和 OS page fault 类似）
+```
+
+**整体架构**：
+
+| 层 | 组件 | 职责 |
+|----|------|------|
+| 接入层 | AsyncLLMEngine / OpenAI-compatible API | HTTP 请求接收、流式输出 |
+| 调度层 | Scheduler | 连续批处理（continuous batching）、抢占、前缀共享 |
+| 执行层 | Worker / ModelRunner | 实际跑 forward、管 KV cache |
+| 算子层 | vLLM kernels / FlashAttention / CUTLASS | fused attention、GEMM |
+
+**连续批处理（Continuous Batching）** 是另一个关键：传统批处理等一批请求都结束才出结果；vLLM 在每个 decoding step 结束后检查哪些序列已生成 EOS，立刻替换进新请求，吞吐比静态批处理高出 2-5 倍。
+
+**前缀缓存（Prefix Caching）**：相同的系统提示 / few-shot 前缀对应的 KV block 可以在请求间复用，第二次请求直接命中缓存跳过 prefill。对多用户共享同一 system prompt 的场景（如 RAG 检索到同一段上下文）效果显著。
+
+```python
+from vllm import LLM, SamplingParams
+
+llm = LLM(model="meta-llama/Llama-3.1-8B-Instruct", tensor_parallel_size=2)
+outputs = llm.generate(
+    ["介绍一下 CUDA 生态", "vLLM 的 PagedAttention 是什么"],
+    SamplingParams(temperature=0.8, max_tokens=256),
+)
+for o in outputs:
+    print(o.outputs[0].text)
+```
+
+**张量并行**：`tensor_parallel_size=N` 把每层的权重矩阵按列/行切到 N 张卡，`nn.Linear` 的 GEMM 在每张卡上只算一部分，之后 all-reduce 合并。底层用 NCCL；单机多卡走 NVLink，多机走 InfiniBand。
+
+延伸阅读：[vLLM 文档](https://docs.vllm.ai/)、[PagedAttention 论文](https://arxiv.org/abs/2309.06180)。
+
+---
+
+### sglang（结构化生成推理框架）
+
+sglang（Structured Generation Language）是面向**复杂多轮、工具调用、结构化输出**场景的推理框架，核心是 **RadixAttention**：用基数树（radix tree）管理 KV Cache，共享前缀自动复用而不用手动指定。
+
+和 vLLM 的对比：
+
+| | vLLM | sglang |
+|--|------|--------|
+| KV Cache 管理 | PagedAttention（block 表） | RadixAttention（radix tree，自动前缀共享） |
+| 适合场景 | 通用推理、高吞吐 | 多轮对话、多步推理、工具调用、结构化输出 |
+| 结构化输出 | 外挂 guidance/outlines | 原生支持 `constrained_decoding` |
+| API 风格 | OpenAI 兼容 HTTP | Python DSL + HTTP |
+
+**RadixAttention 的核心思路**：每段已计算的 KV Cache 对应树上一条路径，新请求先从根走，匹配最长公共前缀后复用已有节点，只对新增部分做 prefill。对 agent 多步调用、同一 prompt 衍生多条链的场景，prefill 重复计算几乎消失。
+
+```python
+import sglang as sgl
+
+@sgl.function
+def qa_chain(s, question):
+    s += sgl.system("你是一个 CUDA 专家")
+    s += sgl.user(question)
+    s += sgl.assistant(sgl.gen("answer", max_tokens=512))
+    s += sgl.user("用一句话总结上面的回答")
+    s += sgl.assistant(sgl.gen("summary", max_tokens=64))
+
+sgl.set_default_backend(sgl.RuntimeEndpoint("http://localhost:30000"))
+state = qa_chain.run(question="解释 PTX 和 SASS 的区别")
+print(state["summary"])
+```
+
+**原生结构化输出**：sglang 内置 JSON schema 约束解码，不需要外部库；对函数调用（tool call）的 JSON 格式保证 token 级合法，不会生成非法 JSON。
+
+延伸阅读：[sglang 文档](https://sglang.readthedocs.io/)、[RadixAttention 论文](https://arxiv.org/abs/2312.07104)。
+
+---
+
+### FlashAttention
+
+FlashAttention 是目前 Transformer 推理和训练最重要的单算子优化，解决的是 attention 的**显存带宽瓶颈**。
+
+**原始 attention 的问题**：`softmax(QK^T/√d)V` 要把 N×N 的注意力矩阵存到 HBM，对长序列（N=4096+）这张矩阵本身就很大，而且要多次读写 HBM，计算本身反而不是瓶颈。
+
+**FlashAttention 的解法**：online softmax + tiling。把 Q、K、V 切成 tile，每次只把一小块搬到 SRAM，在片上算完部分结果再累加到最终输出，整个过程 N×N 矩阵**从不写到 HBM**。
+
+```
+HBM 读写次数：
+  原始 attention：O(N² * d)
+  FlashAttention：O(N * d²/M)   M = SRAM 大小
+```
+
+对 N=4096、d=128、M=100KB，FlashAttention 的 HBM 读写量约是原始的 1/40。
+
+**版本演进**：
+- **v1**：基础 tiling，支持 causal mask，显存从 O(N²) 降到 O(N)
+- **v2**：重写 thread block 分配，提升并行度，A100 上达到理论带宽的 70%
+- **v3**：专为 Hopper 架构（H100）设计，使用 TMA 异步传输 + wgmma 指令，吞吐进一步提升约 2 倍
+
+PyTorch 2.0 起的 `F.scaled_dot_product_attention` 在条件满足时自动调用 FlashAttention：
+
+```python
+import torch, torch.nn.functional as F
+
+q = torch.randn(2, 8, 4096, 128, device="cuda", dtype=torch.float16)
+k = torch.randn_like(q)
+v = torch.randn_like(q)
+
+# 自动选 FlashAttention / cuDNN fused / math backend
+out = F.scaled_dot_product_attention(q, k, v, is_causal=True)
+```
+
+用 `torch.backends.cuda.flash_sdp_enabled()` 可以查当前是否启用了 Flash 路径。
+
+延伸阅读：[FlashAttention-3 论文](https://arxiv.org/abs/2407.08608)。
+
+### 训练框架
+
+#### DeepSpeed
+
+微软开源的大模型训练加速库，核心是 **ZeRO（Zero Redundancy Optimizer）** 显存优化。
+
+传统数据并行每张卡都存一份完整的模型状态（参数 + 梯度 + 优化器状态），显存随模型变大线性增长。ZeRO 把这三类状态切片分布到所有卡上：
+
+| ZeRO 阶段 | 分片内容 | 显存节省（举例，16 卡） |
+|-----------|---------|----------------------|
+| Stage 1 | 优化器状态 | ~4× |
+| Stage 2 | 优化器状态 + 梯度 | ~8× |
+| Stage 3 | 优化器状态 + 梯度 + 参数 | ~16×，接近线性 |
+
+Stage 3 每张卡只存 1/N 的参数，前向/反向时用 all-gather 临时拿到完整参数，计算完立刻释放。代价是通信量增加；NVLink 场景下影响不大，跨节点 InfiniBand 场景需要权衡。
+
+**ZeRO-Infinity** 进一步把参数 offload 到 CPU 内存甚至 NVMe，让单机能训练万亿参数级模型，代价是 PCIe 带宽成为瓶颈。
+
+```python
+# ds_config.json（Stage 2 典型配置）
+{
+  "zero_optimization": {
+    "stage": 2,
+    "allgather_partitions": true,
+    "reduce_scatter": true,
+    "overlap_comm": true,
+    "contiguous_gradients": true
+  },
+  "bf16": { "enabled": true },
+  "gradient_clipping": 1.0
+}
+```
+
+```bash
+deepspeed --num_gpus 8 train.py --deepspeed ds_config.json
+```
+
+DeepSpeed 还提供 **DeepSpeed-MoE**（专家并行）、**DeepSpeed-Inference**（量化推理内核）和 **DeepSpeed-Chat**（RLHF 流水线）。
+
+延伸阅读：[DeepSpeed 文档](https://www.deepspeed.ai/)。
+
+---
+
+#### Megatron-LM
+
+NVIDIA 研究院开发的大模型训练框架，三维并行的标杆实现：**数据并行 × 张量并行 × 流水线并行**。
+
+| 并行类型 | 切分对象 | 适合场景 |
+|---------|---------|---------|
+| 数据并行（DP） | 输入数据 batch | 任何规模，基础 |
+| 张量并行（TP） | 单层权重矩阵按行/列切分 | 单层太大，多卡在同一节点内（走 NVLink） |
+| 流水线并行（PP） | 层间切分，不同节点负责不同层 | 模型层数多，跨节点（走 InfiniBand） |
+
+**张量并行细节**：`nn.Linear(H, 4H)` 的权重矩阵按列切到 N 张卡，每张卡只存 `H × (4H/N)` 的部分，输入广播，输出 all-reduce 合并。对 Transformer 的 MLP 和 self-attention 均有对应的切分方案。
+
+**流水线并行**使用 1F1B（one forward one backward）调度减少 bubble，但 bubble 率随流水线级数 P 增加：`bubble_rate ≈ (P-1)/(m+P-1)`，m 是 micro-batch 数。生产中 P 通常不超过 8。
+
+Megatron-LM 是训练 GPT-3、LLaMA 系列等超大模型的主要工具，代码库同时是研究流水线调度和显存优化的参考实现。
+
+延伸阅读：[Megatron-LM 仓库](https://github.com/NVIDIA/Megatron-LM)。
+
+---
+
+#### PyTorch FSDP（Fully Sharded Data Parallel）
+
+PyTorch 原生的参数分片数据并行，对标 DeepSpeed ZeRO Stage 3，从 PyTorch 1.12 起内置。
+
+```python
+from torch.distributed.fsdp import FullyShardedDataParallel as FSDP
+from torch.distributed.fsdp.wrap import transformer_auto_wrap_policy
+
+model = MyTransformer()
+wrapped = FSDP(
+    model,
+    auto_wrap_policy=transformer_auto_wrap_policy,   # 按 Transformer block 分片
+    mixed_precision=MixedPrecision(
+        param_dtype=torch.bfloat16,
+        reduce_dtype=torch.float32,
+    ),
+    sharding_strategy=ShardingStrategy.FULL_SHARD,   # 对应 ZeRO Stage 3
+)
+```
+
+FSDP 的优势是与 `torch.compile`、`torch.distributed.checkpoint` 等 PyTorch 生态无缝衔接；代价是 API 比 DeepSpeed 配置更底层，调试时需要理解 all-gather / reduce-scatter 的时机。
+
+**FSDP2**（PyTorch 2.4+）重写了内部实现，支持 per-parameter 分片粒度，与 `torch.compile` 的集成更稳定，是新项目的推荐选择。
+
+---
+
+#### torchrun / `torch.distributed`
+
+PyTorch 分布式训练的启动器和通信原语。
+
+```bash
+# 单机 8 卡
+torchrun --nproc_per_node=8 train.py
+
+# 多机：每台机器各跑一次，指定 master 节点
+torchrun --nproc_per_node=8 --nnodes=2 \
+         --node_rank=0 --master_addr="10.0.0.1" --master_port=29500 train.py
+```
+
+`torchrun` 替代了旧的 `python -m torch.distributed.launch`，自动处理进程启动、SIGTERM 信号和弹性扩缩容（Elastic Training，节点失败时自动重组）。
+
+**通信原语**：`dist.all_reduce`、`dist.all_gather`、`dist.reduce_scatter` 底层走 NCCL（NVIDIA）或其他后端（Gloo 用于 CPU / 调试）。操作默认同步，`async_op=True` 返回 `Work` 对象可以用来做计算通信重叠：
+
+```python
+work = dist.all_reduce(tensor, async_op=True)
+# 在等待通信的同时做其他计算
+local_compute(other_tensor)
+work.wait()   # 确保 all_reduce 完成
+```
+
+---
+
+#### torch.compile
+
+PyTorch 2.0 引入的图编译系统，三层组成：
+
+```
+Python 代码
+  → TorchDynamo（字节码捕获，提取静态计算图）
+  → AOTAutograd（提前生成反向图，联合优化前向+反向）
+  → TorchInductor（代码生成：CUDA 生成 Triton kernel，CPU 生成 C++/OpenMP）
+```
+
+```python
+model = MyModel().cuda()
+opt_model = torch.compile(model, mode="max-autotune")  # 离线 autotune 最快
+# 或 mode="reduce-overhead"（减少框架开销，适合小 batch）
+# 或 mode="default"（平衡编译时间和运行时性能）
+```
+
+**`max-autotune` 会在第一次运行时枚举多种 kernel 配置**，耗时较长（几十秒到几分钟），之后缓存复用。生产部署建议提前 warmup 或持久化编译缓存（`TORCHINDUCTOR_CACHE_DIR`）。
+
+**动态 shape**：默认 `dynamic=False`，shape 变了就重新编译；`dynamic=True` 生成符号化 shape 的 kernel，兼容多种 shape，性能略低但不重编译。推理服务常用 `dynamic=True` 或固定几种常见 shape 分别编译。
+
+---
+
+#### torch.distributed.tensor（DTensor）与 DeviceMesh
+
+PyTorch 2.0+ 引入的张量并行原语，让你直接在张量上声明分片策略，不用手写 all-gather / reduce-scatter：
+
+```python
+from torch.distributed.tensor import DeviceMesh, Shard, Replicate, distribute_tensor
+
+mesh = DeviceMesh("cuda", [[0, 1, 2, 3]])   # 4 张卡组成 1D mesh
+
+# 把权重矩阵按列分片到 4 张卡
+weight = distribute_tensor(torch.randn(1024, 4096), mesh, [Shard(dim=1)])
+# Replicate() 表示每张卡都有完整副本
+bias   = distribute_tensor(torch.randn(4096),       mesh, [Replicate()])
+```
+
+DTensor 是 FSDP2 和 Tensor Parallel 的底层基础，也是将来统一 TP / PP / DP 三维并行的抽象层。
+
+延伸阅读：[PyTorch 分布式文档](https://pytorch.org/docs/stable/distributed.html)。
