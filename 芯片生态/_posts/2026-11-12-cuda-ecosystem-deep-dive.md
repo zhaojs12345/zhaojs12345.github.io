@@ -73,7 +73,7 @@ CUDA 生态
 
 ---
 
-## 一、底层基础层
+## 一、驱动与编程模型
 
 ### 1. 驱动
 
@@ -96,24 +96,24 @@ ps:对于硬件设备来说,操作系统下发的所有指令最终都要落到�
 
 **内核态模块**(Linux):
 
-| 模块 | 职责 |
-|------|-----|
-| `nvidia.ko` | 核心,内含 Resource Manager:设备初始化、显存分配、通道与引擎管理、中断、ECC |
-| `nvidia-uvm.ko` | 统一虚拟内存。`cudaMallocManaged`、page fault、按需页迁移都在这里 |
-| `nvidia-modeset.ko` | 显示模式设置(KMS),数据中心卡用不上但通常仍加载 |
-| `nvidia-drm.ko` | 对接 Linux DRM 框架,用于 PRIME、Wayland |
-| `nvidia-peermem.ko` | GPUDirect RDMA 的对等内存注册,让 IB 网卡能直接注册显存 |
+| 模块 | 核心职责 | 详细说明 |
+|------|---------|---------|
+| `nvidia.ko` | 驱动核心，内含 Resource Manager | **设备初始化**: 枚举 PCIe 上的 GPU，加载 GSP 固件，初始化硬件寄存器<br>**显存分配**: 管理 HBM/GDDR 物理内存池，维护空闲页链表，响应 `cuMemAlloc`<br>**通道与引擎**: 为每个进程分配硬件通道，绑定到 Compute/Copy/NVDEC 引擎，负责多进程调度<br>**中断处理**: 处理 GPU 中断，更新 event 状态，唤醒等待进程<br>**ECC 管理**: 读取 ECC 计数器，退役损坏显存页<br>**电源时钟**: 动态调整频率、功耗上限、P-State 切换<br>模块大小 30-50 MB，开源版 `nvidia-open.ko` 从 Turing 起可选，Blackwell 起主推 |
+| `nvidia-uvm.ko` | 统一虚拟内存(UVM)，托管内存的按需页迁移 | **Page Fault 处理**: CPU/GPU 访问不在当前侧的托管内存时捕获 fault，启动页迁移<br>**迁移策略**: 按访问频率决定页归属，支持 `cudaMemPrefetchAsync` 预取<br>**Coherence 维护**: 保证 CPU 与 GPU 数据一致，多 GPU 跨卡同步<br>**显存超额**: 允许托管内存 oversubscribe，冷页换出到系统内存<br>依赖 `nvidia.ko`，数据中心高性能场景常禁用以避免 page fault 开销 |
+| `nvidia-modeset.ko` | 显示模式设置(KMS) | **显示输出**: 控制 DP/HDMI 输出，设置分辨率/刷新率，处理热插拔<br>**Framebuffer**: 为控制台和桌面分配 framebuffer，管理 TTY 画面<br>**多显示器**: 处理扩展/镜像拓扑，与 X11/Wayland 协作<br>**数据中心**: 训练推理不需要，但发行版默认加载，可用 `modprobe.blacklist` 禁用 |
+| `nvidia-drm.ko` | 对接 Linux DRM 框架 | **GEM/TTM**: 实现 DRM 显存管理接口，让 Mesa/Wayland 能分配显存、提交渲染<br>**PRIME**: 支持 NVIDIA 渲染 + Intel iGPU 输出（笔记本混合显卡）<br>**Wayland**: Wayland 合成器需要 DRM 才能直接操作显卡<br>数据中心不需要，但容器部署时为兼容性一起挂载 |
+| `nvidia-peermem.ko` | GPUDirect RDMA 对等内存注册 | **显存注册**: 把 GPU 显存物理地址注册到 Linux RDMA 子系统(IB Verbs)<br>**Pin 页**: 防止已注册显存页被换出或移动，保证 RDMA 传输地址有效<br>**IB 协作**: 对接 Mellanox/Broadcom IB 驱动，实现 GPU→网卡→对端 GPU 零拷贝<br>**使用场景**: 多节点分布式训练(NCCL over IB)，需 IB 驱动 + 交换机支持，单机/NVLink 不需要 |
 
 **用户态组件**:
 
-| 组件 | 职责 |
-|------|-----|
-| `libcuda.so` | Driver API 的实现,整个 CUDA 的入口 |
-| `libnvidia-ptxjitcompiler.so` | PTX → SASS 的运行时编译 |
-| `libnvidia-ml.so` | NVML,`nvidia-smi` 的后端,也是各类监控系统的数据源 |
-| `libnvidia-encode/decode.so` | NVENC/NVDEC 的接口层 |
-| `nvidia-persistenced` | 持久化模式守护进程,避免驱动反复初始化带来的秒级延迟 |
-| `nvidia-fabricmanager` | NVSwitch 系统的 fabric 配置,DGX/NVL72 上它不起来多卡就不通 |
+| 组件 | 核心职责 | 详细说明 |
+|------|---------|---------|
+| `libcuda.so` | Driver API 实现，CUDA 入口 | **API 实现**: 实现所有 `cu*` 开头的 Driver API 函数（`cuInit`、`cuMemAlloc`、`cuLaunchKernel` 等）<br>**ioctl 转发**: 用户态调用经此库转为 ioctl 系统调用，陷入 `nvidia.ko`<br>**上下文管理**: 维护进程的 GPU 上下文句柄、设备指针映射表<br>**命令缓冲**: kernel launch 走快路径时，在用户态填充命令缓冲区后直接敲 doorbell<br>**版本检查**: 启动时检查驱动版本兼容性，不匹配则报 `driver version insufficient`<br>Runtime API (`libcudart.so`) 底层依赖此库，所有 CUDA 程序最终都要加载它 |
+| `libnvidia-ptxjitcompiler.so` | PTX → SASS 运行时编译 | **JIT 编译**: 当 fatbin 中没有当前架构的 SASS 时，驱动调用此库把 PTX 编译成 SASS<br>**优化管道**: 包含寄存器分配、指令调度、循环展开等 GPU 专有优化 pass<br>**缓存管理**: 编译结果写入 `~/.nv/ComputeCache/<hash>/`，下次启动复用<br>**架构适配**: 支持所有 compute capability (sm_35 到 sm_100+)，同一份 PTX 可在不同代 GPU 上编译<br>体积 ~100 MB，包含完整的编译器后端。这是首次运行慢的根源——第一次编译需要几秒到几十秒 |
+| `libnvidia-ml.so` | NVML 管理库，监控数据源 | **硬件监控**: 读取温度、功耗、风扇转速、时钟频率、GPU 利用率、显存占用<br>**进程查询**: 列出当前使用 GPU 的进程 PID、显存占用、运行时长（`nvidia-smi` 的进程表来自此）<br>**配置管理**: 设置功耗上限、时钟锁定、持久化模式、ECC 开关<br>**拓扑查询**: NVLink 连接状态、PCIe 拓扑、NUMA 亲和性<br>**事件通知**: 注册回调监听 ECC 错误、温度告警、XID 事件<br>Python 绑定: `pynvml` / `py3nvml`，Prometheus 等监控系统通过此库采集指标 |
+| `libnvidia-encode.so`<br>`libnvidia-decode.so` | NVENC/NVDEC 硬件编解码 | **NVENC (编码)**: H.264/H.265/AV1 硬件编码，视频录制、推流、转码场景<br>**NVDEC (解码)**: 视频解码到 GPU 显存，避免 CPU 解码后再拷贝<br>**零拷贝路径**: 解码后直接送 CUDA kernel 处理（视频分析、CV 预处理），编码前直接从 kernel 输出取数据<br>**多流并发**: 单卡支持多路编解码（H100 支持 5 路 4K 编码），共享编解码引擎<br>FFmpeg 通过 `nvenc`/`cuvid` 滤镜调用，PyTorch 视频读取也可走此路径（`torchvision.io` + GPU decode） |
+| `nvidia-persistenced` | 持久化模式守护进程 | **避免冷启动**: 未开启时，第一次 `cudaSetDevice` 需要初始化硬件、加载 GSP 固件，耗时 1-5 秒<br>**驻留上下文**: 守护进程启动后持有一个空上下文，保持 GPU 初始化状态，后续进程秒开<br>**适用场景**: 推理服务、交互式开发、频繁启停的任务。训练任务通常长运行不需要<br>**启动命令**: `sudo nvidia-persistenced --user <user>`，或在 `/etc/systemd/system/` 配置 service<br>代价: 每张卡占 ~200 MB 显存。多租户环境建议按需开启，避免空闲卡也被占用 |
+| `nvidia-fabricmanager` | NVSwitch Fabric 配置管理 | **NVSwitch 初始化**: 配置 NVSwitch 交换芯片的路由表、链路训练、拓扑发现<br>**多 GPU 互联**: DGX/HGX 系统中，8 卡通过 NVSwitch 全互联（每对卡 900 GB/s），它不起来卡间通信会失败<br>**Fabric 健康监控**: 检测 NVLink 链路错误、带宽降级、重训练事件<br>**必需场景**: NVL72 (72 卡机柜)、DGX H100/B200、HGX 服务器。普通 PCIe 卡或 2-4 卡 NVLink 直连不需要<br>启动: `sudo nv-fabricmanager`，或 systemd service。日志在 `/var/log/fabricmanager.log`，启动失败看这里排查 |
 
 用户态到硬件之间并非两段,中间还隔着一层 {% include tip.html id="gsp" %}。Blackwell 起官方主推开源内核模块,也是以它为前提:
 
@@ -121,23 +121,15 @@ ps:对于硬件设备来说,操作系统下发的所有指令最终都要落到�
 用户态 libcuda.so  →  内核态 nvidia.ko  →  GPU 上的 GSP 固件  →  硬件
 ```
 
-#### 驱动的核心职能
+#### 驱动的核心功能
 
-按实际承担的工作分,**五个核心职能 + 三个管理面**。核心的五项缺一不可,管理面是运维要用但程序本身不依赖的。
+**调度、隔离与错误处理。** 通道到各引擎(Compute / Copy / NVDEC)的分派、进程间的时间片轮转与抢占、MPS 与 MIG 的隔离,以及 ECC、XID 上报、显存页退役,和不可纠正错误之后的 context 作废语义。
 
-**一、设备与上下文管理。** 枚举 GPU、加载 {% include tip.html id="gsp" %}、建立 context。Context 是一切资源的归属单位:一个进程在一块卡上拥有独立的虚拟地址空间、通道与资源句柄,两个进程的设备指针互不相干。Runtime API 所说的 primary context,就是驱动替你隐式建的那一个。对应 `cuInit` / `cuDeviceGet` / `cuCtxCreate`。
+**监控。** NVML 提供温度、功耗、时钟、利用率与进程清单,`nvidia-smi` 的全部数据来自这里。
 
-**二、显存与虚拟地址空间。** 分配物理显存、维护 GPU 侧页表、管理 BAR 窗口,并提供统一虚拟寻址(UVA)让 CPU 与 GPU 的指针落在同一地址空间;托管内存的 page fault 与按需迁移也在这一层,由 `nvidia-uvm.ko` 承担。对应 `cuMemAlloc` / `cuMemcpy` / `cuMemCreate`。
+**多卡互联。** P2P 建链与地址互映射、GPUDirect RDMA 的显存注册、与 Fabric Manager 协同配置 NVSwitch,详见后文"十、多 GPU / 多节点并行"章节。
 
-**三、代码加载与 JIT 编译。** 把 cubin/fatbin 载入 GPU、解析符号、返回函数句柄;当二进制里没有当前架构的 SASS 时,用其中的 PTX 现场编译。编译结果缓存在 `~/.nv/ComputeCache`,这正是某些程序第一次运行格外慢的原因。对应 `cuModuleLoad` / `cuModuleGetFunction`。
-
-**四、工作提交与同步。** 把 kernel launch 与拷贝命令写进命令缓冲区并敲 doorbell;维护 stream 的顺序语义、event 的时间戳与跨流依赖、host 侧的等待。CUDA Graph 则是把整张图一次提交。**五项里只有这一项有快路径**——提交在用户态完成,不陷内核。对应 `cuLaunchKernel` / `cuStreamSynchronize` / `cuEventRecord`。
-
-**五、调度、隔离与错误处理。** 通道到各引擎(Compute / Copy / NVDEC)的分派、进程间的时间片轮转与抢占、MPS 与 MIG 的隔离,以及 ECC、XID 上报、显存页退役,和不可纠正错误之后的 context 作废语义。
-
-三个管理面分别是:**监控**,即 NVML 提供的温度、功耗、时钟、利用率与进程清单,`nvidia-smi` 的全部数据来自这里;**多卡互联**,包括 P2P 建链与地址互映射、GPUDirect RDMA 的显存注册、与 Fabric Manager 协同配置 NVSwitch;**版本兼容**,即驱动与 Toolkit 之间的版本契约,它不是运行时功能,却决定了容器能不能起来。
-
-回到前面那条快慢路径的划分:**第一、二、三项全是慢路径**,每次调用都要陷内核;**只有第四项有快路径**。这解释了工程上那条经验——初始化、显存分配、模块加载都应在启动阶段一次做完,热循环里只留 launch。
+驱动的其他核心职能(上下文管理、显存分配、代码加载、工作提交)在后续章节展开:编译工具链讲代码加载与 JIT,Runtime 讲 API 封装与执行模型。
 
 #### nvidia-smi
 
@@ -187,282 +179,7 @@ nvidia-smi mig -lgip              # 列出可用的 GPU 实例 profile
 nvidia-smi mig -cgi 1g.10gb -C    # 创建一个 1g.10gb 实例
 nvidia-smi                        # MIG 开启后,每个实例显示成独立"设备"
 
-### 2. CUDA Runtime
-
-Runtime API 是 CUDA Toolkit 提供的高层封装,头文件 `cuda_runtime.h`,链接库 `libcudart.so`。绝大多数开发者和深度学习框架实际用的都是它——写 `cudaMalloc`、写三尖括号启动 kernel,走的就是这一层。
-
-#### 定位:它不绕过驱动,而是坐在驱动上面
-
-调用链是三段:
-
-```
-你的代码  →  libcudart.so (Runtime API)  →  libcuda.so (Driver API)  →  内核模块  →  GPU
-```
-
-Runtime API 没有任何绕过 Driver API 的特权通道,**它能做的事 Driver API 都能做**,区别只在谁来管理那些琐碎的状态。这里有一条关键的版本边界:
-
-| | 跟谁走 | 谁提供 |
-|---|-------|-------|
-| `libcudart.so` | CUDA Toolkit 版本 | Toolkit,可随应用一起分发,也可静态链接(`cudart_static`) |
-| `libcuda.so` | **驱动版本** | 驱动安装包,只能由宿主机提供 |
-
-容器里绝大多数"CUDA 版本不匹配"的报错都出在这条线上:镜像里带的是 Toolkit(`libcudart`),宿主机提供的是驱动(`libcuda`),两者的兼容关系由驱动版本决定,不是由镜像里的 CUDA 版本决定。
-
-#### 与 Driver API 的关系
-
-两套 API 功能基本对等,差别在抽象层级:
-
-| | Driver API | Runtime API |
-|---|-----------|------------|
-| Context | 显式 `cuCtxCreate`,自己管压栈出栈 | 隐式,首次调用时惰性创建 primary context |
-| 模块加载 | 显式 `cuModuleLoad` + `cuModuleGetFunction` | 由 `nvcc` 把 fatbinary 嵌进可执行文件并自动注册 |
-| 启动 kernel | `cuLaunchKernel`,参数打包成指针数组 | `kernel<<<grid, block>>>(args)`,由 `nvcc` 翻译 |
-| 错误类型 | `CUresult` | `cudaError_t`(与前者一一对应但枚举值不同) |
-| 典型使用者 | 框架、JIT 编译器、运行时库 | 应用代码、算子实现 |
-
-**primary context 是两者的交汇点。** Runtime 为每个设备维护一个 primary context,进程内所有 host 线程共享它;而 `cuCtxCreate` 创建的是独立 context。如果一个进程里既有 Runtime 代码又有 Driver API 代码(用 CuPy 或 Triton 时很常见),应当用 `cuDevicePrimaryCtxRetain` 拿到 Runtime 在用的那一个,而不是另建一个——否则两边的显存指针互不可见。
-
-**什么时候仍然需要直接用 Driver API**:运行期动态加载 cubin 或 PTX(Triton、CuPy 这类 JIT 路线必须如此)、部署环境不装 Toolkit、需要精细控制 context 的创建与销毁、需要多 context 做隔离。
-
-#### 核心功能
-
-| 类别 | 主要接口 |
-|------|---------|
-| 设备管理 | `cudaSetDevice`、`cudaGetDeviceProperties`、`cudaDeviceReset` |
-| 显存管理 | `cudaMalloc` / `cudaFree`、`cudaMemcpy`、`cudaMallocManaged`(托管内存)、`cudaHostAlloc`(锁页内存) |
-| 流序分配器 | `cudaMallocAsync` / `cudaFreeAsync` 与内存池 `cudaMemPool` |
-| 启动 kernel | `kernel<<<...>>>`、`cudaLaunchKernel`、`cudaFuncSetAttribute`(调整动态共享内存上限等) |
-| 流与事件 | `cudaStreamCreate`、`cudaEventRecord`、`cudaStreamWaitEvent`、流优先级 |
-| 图 | stream capture、`cudaGraphInstantiate`、`cudaGraphLaunch` |
-| 同步 | `cudaStreamSynchronize`、`cudaDeviceSynchronize` |
-| 错误处理 | `cudaGetLastError`、`cudaPeekAtLastError` |
-| 占用率计算 | `cudaOccupancyMaxActiveBlocksPerMultiprocessor` |
-
-有两处值得单独记住,它们都直接接着上一节的快慢路径:
-
-**惰性初始化的代价集中在第一次调用。** 第一次 CUDA 调用会触发 primary context 创建,耗时在百毫秒量级并吃掉数百 MB 显存。CUDA 12 起默认 `CUDA_MODULE_LOADING=LAZY`,模块按需加载而非启动时全量注册,显著缩短启动时间、也减少无谓的显存占用。测性能时第一次迭代必须排除在外,原因就在这里。
-
-**`cudaMallocAsync` 是驱动层面的显存池。** 它基于 VMM 接口实现,分配与释放挂在流的时序上,复用已有显存而不每次陷内核。这正是前面说的"慢路径"的官方解法——在它出现之前,各框架只能自己造显存池。
-
-### 3. PTX(Parallel Thread Execution)
-
-并行线程执行(PTX)是一种虚拟机指令集架构,从一开始就是 CUDA 的一部分。可以把 PTX 视为 NVIDIA CUDA GPU 计算平台的汇编语言。
-
-- 类似 LLVM IR,跨 GPU 架构可移植
-- 可用 NVRTC 在运行时从 PTX JIT 编译为 SASS
-- 是 `nvcc` 中间产物,也可手写嵌入 `.cu` 文件
-
-#### PTX 长什么样
-
-一个 `out[i] = in[i] + 1.0f` 的 kernel,PTX 大致是这样:
-
-```ptx
-.visible .entry _Z3addPf(
-    .param .u64 _Z3addPf_param_0
-)
-{
-    .reg .f32       %f<3>;
-    .reg .b64       %rd<3>;
-
-    ld.param.u64    %rd1, [_Z3addPf_param_0];
-    cvta.to.global.u64      %rd2, %rd1;
-    ld.global.f32   %f1, [%rd2];
-    add.f32         %f2, %f1, 0f3F800000;
-    st.global.f32   [%rd2], %f2;
-    ret;
-}
-```
-
-自己生成一份看看:
-
-```bash
-nvcc -ptx kernel.cu -o kernel.ptx
-```
-
-延伸阅读:NVIDIA 官方博客 [Understanding PTX, the Assembly Language of CUDA GPU Computing](https://developer.nvidia.cn/blog/understanding-ptx-the-assembly-language-of-cuda-gpu-computing/)。
-
-### 4. SASS(Shader Assembly)
-
-SASS 是 GPU 真正执行的原生机器码,由 `ptxas` 从 PTX 编译而来,与具体架构绑定(`sm_80`、`sm_90` 等)。如果说 PTX 是 CUDA 的"汇编语言",那 SASS 才是这颗芯片的汇编语言——PTX 还要再翻译一次,SASS 直接送进 SM 执行。
-（实际上一般用户很难接触到SASS，因此个人理解仅需要了解到他的定位即可）
-
-- `cuobjdump --dump-sass` 可反汇编查看
-- 调优极致性能时需阅读 SASS 确认 stall / bank conflict
-
-#### SASS 长什么样
-
-还是那个 `out[i] = in[i] + 1.0f`,编到 `sm_80` 之后大致是:
-
-```
-        /*0000*/     MOV R1, c[0x0][0x28] ;
-        /*0010*/     S2R R0, SR_CTAID.X ;
-        /*0020*/     ULDC.64 UR4, c[0x0][0x118] ;
-        /*0030*/     IMAD R0, R0, c[0x0][0x0], R3 ;
-        /*0040*/     IMAD.WIDE R2, R0, R5, c[0x0][0x160] ;
-        /*0050*/     LDG.E R0, [R2.64] ;
-        /*0060*/     FADD R0, R0, 1 ;
-        /*0070*/     STG.E [R2.64], R0 ;
-        /*0080*/     EXIT ;
-```
-
-自己生成一份:
-
-```bash
-nvcc -cubin -arch=sm_80 kernel.cu -o kernel.cubin
-cuobjdump -sass kernel.cubin      # 反汇编
-nvdisasm -c kernel.cubin          # 带控制流的反汇编
-```
-
-和 PTX 对照着看,三处差别最明显:
-
-**寄存器是实的。** `R0`、`R1` 是编号固定的物理寄存器,不再是 PTX 里数量无限的 `%f1`。所以**只有看 SASS(或 `ptxas -v`)才知道一个 kernel 真实用了多少寄存器、会不会限制 occupancy**。
-
-**多了常量存储访问。** `c[0x0][0x28]`、`c[0x0][0x160]` 是 constant bank,kernel 参数、grid 维度这些都由驱动预先放在这里,kernel 启动时不是"传参"而是读常量存储。
-
-**指令是这一代硬件专有的。** `LDG`(global load)、`STG`、`S2R`(读特殊寄存器)、`ULDC`(uniform 常量加载,Turing 起才有)。每代架构的指令集都会变,NVIDIA 也不提供完整的 SASS 指令手册,只在 CUDA Binary Utilities 里列出助记符。
-
-实际调优时最常从 SASS 里找这几样东西:`HMMA` / `IMMA` 确认 Tensor Core 指令有没有真的生成;`LDG.E.128` 确认访存有没有被向量化;**`STL` / `LDL` 则是坏消息——它们是 local memory 访问,意味着寄存器不够用、发生了 spill**。
-
-延伸阅读:NVIDIA 官方文档 [CUDA Binary Utilities](https://docs.nvidia.com/cuda/cuda-binary-utilities/)。
-
-### 5. NVVM IR
-
-NVVM IR 是基于 LLVM IR 的中间表示,也是 `libNVVM` 编译器后端的输入格式。它在整条编译链里的位置比 PTX 更靠前:`nvcc` 内部的设备端前端 `cicc` 先把 `.cu` 降到 NVVM IR,再由 libNVVM 生成 PTX。
-
-```
-.cu  →[cicc]→  NVVM IR  →[libNVVM]→  PTX  →[ptxas]→  SASS
-```
-
-它的意义在于**给第三方编译器留了一个接入点**。任何已经基于 LLVM 的语言或框架——Numba、Julia、MLIR、Triton 的早期后端——都不必自己生成 PTX 文本,只要产出符合 NVVM 规范的 LLVM IR,剩下的交给 libNVVM。这也是为什么 Python 写的 kernel 能编译成 GPU 代码:Numba 的 `@cuda.jit` 走的正是这条路。
-
-NVVM IR 不是任意的 LLVM IR,而是一个**受约束的子集加一组约定**:地址空间有固定编号(1 是 global、3 是 shared、4 是 constant、5 是 local),GPU 专有能力通过 `llvm.nvvm.*` intrinsic 暴露,kernel 入口靠 `nvvm.annotations` 元数据标记。
-
-#### NVVM IR 长什么样
-
-同一个 `out[i] = in[i] + 1.0f`,NVVM IR 大致是:
-
-```llvm
-define void @add(float addrspace(1)* %out) {
-entry:
-  %tid = call i32 @llvm.nvvm.read.ptx.sreg.tid.x()
-  %idx = zext i32 %tid to i64
-  %ptr = getelementptr inbounds float, float addrspace(1)* %out, i64 %idx
-  %val = load float, float addrspace(1)* %ptr, align 4
-  %res = fadd float %val, 1.000000e+00
-  store float %res, float addrspace(1)* %ptr, align 4
-  ret void
-}
-
-declare i32 @llvm.nvvm.read.ptx.sreg.tid.x()
-
-!nvvm.annotations = !{!0}
-!0 = !{void (float addrspace(1)*)* @add, !"kernel", i32 1}
-```
-
-三处 NVVM 特有的痕迹:`addrspace(1)` 标明这是全局内存指针;`llvm.nvvm.read.ptx.sreg.tid.x` 这类 intrinsic 对应 PTX 里的特殊寄存器 `%tid.x`;末尾的 `nvvm.annotations` 把 `@add` 标记为 kernel 而非普通设备函数——没有这条元数据,它编出来只是个 `.func`,不是可启动的 `.entry`。
-
-用 Numba 可以直接把它打印出来:
-
-```python
-from numba import cuda
-
-@cuda.jit
-def add(out):
-    i = cuda.grid(1)
-    out[i] += 1.0
-
-print(add.inspect_llvm())   # NVVM IR
-print(add.inspect_asm())    # 生成的 PTX
-```
-
-**和 PTX 的分工**:NVVM IR 仍是编译器世界的通用表示,带类型系统、SSA、可做各种 LLVM 优化 pass;PTX 已经是面向 GPU 执行模型的虚拟汇编。所以优化主要发生在 NVVM 这一层,PTX 之后只剩寄存器分配和指令调度。
-
-延伸阅读:NVIDIA 官方文档 [NVVM IR Specification](https://docs.nvidia.com/cuda/nvvm-ir-spec/)。
-
-### 6. 整体编译流程
-
-#### cubin
-
-cubin（CUDA Binary）是针对**单一具体架构**的 device 机器码，本质上是 ELF 格式，里面是 SASS 指令。
-
-特点：
-- **架构绑定**：sm_80 的 cubin 只能在 Ampere 上跑，拿到 Hopper 上直接报错
-- **不可移植**：SASS 指令集随架构变化，没有向后兼容承诺
-- **加载即执行**：驱动拿到 cubin 不需要再编译，直接加载，启动延迟最低
-
-#### fatbinary
-
-fatbinary 是把**多份 cubin + 可选的 PTX** 打包在一起的容器，格式私有。
-
-```
-fatbinary 内部结构：
-├── cubin  sm_80  (Ampere SASS)
-├── cubin  sm_90  (Hopper SASS)
-└── PTX    compute_80  (兜底，供未来架构 JIT)
-```
-
-NVCC 内部用 `fatbinary` 工具合并这些产物，最终把 fatbinary 以数据段（`.nv_fatbin`）形式嵌入 host 的 ELF 可执行文件。
-
-#### 运行时选择逻辑
-
-CUDA Driver 在 `cuModuleLoad` 时扫描 fatbinary，选择逻辑：
-
-```
-当前 GPU 是 sm_89?
-  ├─ fatbinary 里有 sm_89 cubin? → 直接用
-  ├─ 有 PTX (compute_80)? → JIT 编译成 sm_89 SASS，缓存到 ~/.nv/ComputeCache
-  └─ 什么都没有 → CUDA_ERROR_NO_BINARY_FOR_GPU
-```
-
-注意：cubin **不能向下兼容**（sm_90 的 cubin 不能跑在 sm_80 上），PTX **可以向前兼容**（compute_80 的 PTX 可以 JIT 成 sm_90 的 SASS，只是用不上新架构特性）。
-
-#### 什么时候会生成 cubin / fatbinary
-
-| 场景 | cubin | fatbinary |
-|------|-------|-----------|
-| 普通 `nvcc` 编译 | 内部中间产物，不落盘 | 嵌入最终 ELF，不单独落盘 |
-| 显式标志 | `nvcc -cubin` 或 `ptxas` 直接调用 | `nvcc -fatbin` |
-| 保留中间产物 | `nvcc --keep` | `nvcc --keep` |
-| 典型用途 | 反汇编/分析 SASS、自定义加载 | 多架构分发、手动设备代码加载 |
-
-实际开发中大多数人从不直接接触这两种文件——`nvcc` 把整个流程封装好，cubin 和 fatbinary 都作为内部产物被消化掉，最终只看到一个可执行文件或 `.so`。只有做底层分析（性能调优看 SASS）或自定义运行时加载时才会显式操作它们。
-
-#### NVCC 与 ptxas 的区别
-
-两者经常一起出现，但分工完全不同：
-
-**NVCC 是编译器驱动（Compiler Driver）**，不编译任何代码，只是按顺序调度一组工具：
-
-```
-.cu
- └─ nvcc
-      ├─ host 代码  → g++/clang  → x86 object
-      └─ device 代码
-           ├─ cicc   → NVVM IR → PTX
-           ├─ ptxas  → PTX → cubin (SASS)
-           ├─ fatbinary → 打包多架构产物
-           └─ 链接合并 → 最终 ELF
-```
-
-用 `nvcc --dryrun` 可以把它内部调用的每一条命令原样打印出来，你会发现 nvcc 自己一行代码都没编译。
-
-**ptxas 是真正的汇编器**，职责单一：把 PTX 文本翻译成特定架构的 SASS 机器码（cubin）。寄存器分配、指令调度、寄存器溢出检测都发生在这一步。
-
-| | NVCC | ptxas |
-|---|---|---|
-| 本质 | 编译器驱动，调度工具链 | PTX 汇编器，真正做编译 |
-| 输入 | `.cu` 源文件 | `.ptx` 文件 |
-| 输出 | 可执行文件 / `.so` / `.o` | `.cubin`（单架构 SASS）|
-| 能否独立使用 | 是，日常编译入口 | 是，PTX 分析/调优时单独调用 |
-| 寄存器分配 | 不做，转交 ptxas | 在此发生 |
-| 多架构支持 | 是（`-gencode` 多次调用 ptxas）| 否，每次只针对一个架构 |
-| 典型使用场景 | 日常构建 | `--verbose` 查寄存器用量、优化 spill |
-
-一句话：**nvcc 是外壳，ptxas 是内核**。日常用 nvcc 编译，只有在需要精细控制 PTX → SASS 这一步时（比如限制寄存器数、分析 spill）才直接调用 ptxas 或通过 `nvcc --ptxas-options=-v` 把参数透传给它。
-
----
-
-## 二、编程模型核心概念
+### 2. 编程模型核心概念
 
 ### 线程层次
 
@@ -609,7 +326,7 @@ Grid 级同步需要用 `cudaLaunchCooperativeKernel` 启动，且对 SM 数量�
 
 ---
 
-## 三、编译工具链
+## 二、编译工具链
 
 #### 导读：编译流程
 
@@ -625,6 +342,140 @@ Grid 级同步需要用 `cudaLaunchCooperativeKernel` 启动，且对 SM 数量�
 **反汇编（Disassembly）**是编译的逆向，但只能逆到汇编层：把二进制机器码翻译回人类可读的汇编文本。对 CUDA 来说，就是把 cubin 里的 SASS 机器码还原成带助记符的指令序列。这个过程几乎无损——汇编与机器码之间一一对应，信息没有丢失。
 
 它和**反编译（Decompilation）**不是一回事。反编译要从机器码还原回高层语言（比如 C++），需要重建变量名、控制流、数据类型，信息损失大，GPU 代码更是如此。CUDA 生态里的 `cuobjdump` 和 `nvdisasm` 做的都是**反汇编**，产物是 SASS 汇编文本或 PTX 文本，不是 `.cu` 源代码。反汇编的典型用途：排查 occupancy 瓶颈（数寄存器数量）、验证编译器是否生成了预期的向量化或异步拷贝指令、对比优化前后的指令差异。
+
+#### 中间表示层：NVVM IR、PTX、SASS
+
+编译链中有三个关键的中间层，从高到低分别是：
+
+```
+.cu  →[cicc]→  NVVM IR  →[libNVVM]→  PTX  →[ptxas]→  SASS
+```
+
+**NVVM IR** 是基于 LLVM IR 的中间表示，也是 `libNVVM` 编译器后端的输入格式。它在整条编译链里的位置比 PTX 更靠前：`nvcc` 内部的设备端前端 `cicc` 先把 `.cu` 降到 NVVM IR，再由 libNVVM 生成 PTX。
+
+它的意义在于**给第三方编译器留了一个接入点**。任何已经基于 LLVM 的语言或框架——Numba、Julia、MLIR、Triton 的早期后端——都不必自己生成 PTX 文本，只要产出符合 NVVM 规范的 LLVM IR，剩下的交给 libNVVM。这也是为什么 Python 写的 kernel 能编译成 GPU 代码：Numba 的 `@cuda.jit` 走的正是这条路。
+
+NVVM IR 不是任意的 LLVM IR，而是一个**受约束的子集加一组约定**：地址空间有固定编号(1 是 global、3 是 shared、4 是 constant、5 是 local)，GPU 专有能力通过 `llvm.nvvm.*` intrinsic 暴露，kernel 入口靠 `nvvm.annotations` 元数据标记。
+
+**PTX（Parallel Thread Execution）** 是 CUDA 的虚拟机指令集架构，可以把它视为 NVIDIA GPU 计算平台的汇编语言。
+
+- 类似 LLVM IR，跨 GPU 架构可移植
+- 可用 NVRTC 在运行时从 PTX JIT 编译为 SASS
+- 是 `nvcc` 中间产物，也可手写嵌入 `.cu` 文件
+
+一个 `out[i] = in[i] + 1.0f` 的 kernel，PTX 大致是这样：
+
+```ptx
+.visible .entry _Z3addPf(
+    .param .u64 _Z3addPf_param_0
+)
+{
+    .reg .f32       %f<3>;
+    .reg .b64       %rd<3>;
+
+    ld.param.u64    %rd1, [_Z3addPf_param_0];
+    cvta.to.global.u64      %rd2, %rd1;
+    ld.global.f32   %f1, [%rd2];
+    add.f32         %f2, %f1, 0f3F800000;
+    st.global.f32   [%rd2], %f2;
+    ret;
+}
+```
+
+自己生成一份：`nvcc -ptx kernel.cu -o kernel.ptx`
+
+**SASS（Shader Assembly）** 是 GPU 真正执行的原生机器码，由 `ptxas` 从 PTX 编译而来，与具体架构绑定（`sm_80`、`sm_90` 等）。如果说 PTX 是 CUDA 的"汇编语言"，那 SASS 才是这颗芯片的汇编语言——PTX 还要再翻译一次，SASS 直接送进 SM 执行。
+
+同一个 kernel 编到 `sm_80` 之后大致是：
+
+```
+        /*0000*/     MOV R1, c[0x0][0x28] ;
+        /*0010*/     S2R R0, SR_CTAID.X ;
+        /*0020*/     ULDC.64 UR4, c[0x0][0x118] ;
+        /*0030*/     IMAD R0, R0, c[0x0][0x0], R3 ;
+        /*0040*/     IMAD.WIDE R2, R0, R5, c[0x0][0x160] ;
+        /*0050*/     LDG.E R0, [R2.64] ;
+        /*0060*/     FADD R0, R0, 1 ;
+        /*0070*/     STG.E [R2.64], R0 ;
+        /*0080*/     EXIT ;
+```
+
+和 PTX 对照着看，三处差别最明显：
+
+**寄存器是实的。** `R0`、`R1` 是编号固定的物理寄存器，不再是 PTX 里数量无限的 `%f1`。所以**只有看 SASS（或 `ptxas -v`）才知道一个 kernel 真实用了多少寄存器、会不会限制 occupancy**。
+
+**多了常量存储访问。** `c[0x0][0x28]`、`c[0x0][0x160]` 是 constant bank，kernel 参数、grid 维度这些都由驱动预先放在这里，kernel 启动时不是"传参"而是读常量存储。
+
+**指令是这一代硬件专有的。** `LDG`（global load）、`STG`、`S2R`（读特殊寄存器）、`ULDC`（uniform 常量加载，Turing 起才有）。每代架构的指令集都会变，NVIDIA 也不提供完整的 SASS 指令手册，只在 CUDA Binary Utilities 里列出助记符。
+
+实际调优时最常从 SASS 里找这几样东西：`HMMA` / `IMMA` 确认 Tensor Core 指令有没有真的生成；`LDG.E.128` 确认访存有没有被向量化；**`STL` / `LDL` 则是坏消息——它们是 local memory 访问，意味着寄存器不够用、发生了 spill**。
+
+生成和查看命令：
+
+```bash
+# PTX
+nvcc -ptx kernel.cu -o kernel.ptx
+
+# SASS
+nvcc -cubin -arch=sm_80 kernel.cu -o kernel.cubin
+cuobjdump -sass kernel.cubin      # 反汇编
+nvdisasm -c kernel.cubin          # 带控制流的反汇编
+
+# NVVM IR (通过 Numba)
+from numba import cuda
+@cuda.jit
+def add(out):
+    i = cuda.grid(1)
+    out[i] += 1.0
+print(add.inspect_llvm())   # NVVM IR
+print(add.inspect_asm())    # PTX
+```
+
+延伸阅读：[Understanding PTX](https://developer.nvidia.cn/blog/understanding-ptx-the-assembly-language-of-cuda-gpu-computing/)、[CUDA Binary Utilities](https://docs.nvidia.com/cuda/cuda-binary-utilities/)、[NVVM IR Specification](https://docs.nvidia.com/cuda/nvvm-ir-spec/)。
+
+#### cubin 与 fatbinary
+
+**cubin（CUDA Binary）**是针对**单一具体架构**的 device 机器码，本质上是 ELF 格式，里面是 SASS 指令。
+
+特点：
+- **架构绑定**：sm_80 的 cubin 只能在 Ampere 上跑，拿到 Hopper 上直接报错
+- **不可移植**：SASS 指令集随架构变化，没有向后兼容承诺
+- **加载即执行**：驱动拿到 cubin 不需要再编译，直接加载，启动延迟最低
+
+**fatbinary** 是把**多份 cubin + 可选的 PTX** 打包在一起的容器，格式私有。
+
+```
+fatbinary 内部结构：
+├── cubin  sm_80  (Ampere SASS)
+├── cubin  sm_90  (Hopper SASS)
+└── PTX    compute_80  (兜底，供未来架构 JIT)
+```
+
+NVCC 内部用 `fatbinary` 工具合并这些产物，最终把 fatbinary 以数据段（`.nv_fatbin`）形式嵌入 host 的 ELF 可执行文件。
+
+**运行时选择逻辑**
+
+CUDA Driver 在 `cuModuleLoad` 时扫描 fatbinary，选择逻辑：
+
+```
+当前 GPU 是 sm_89?
+  ├─ fatbinary 里有 sm_89 cubin? → 直接用
+  ├─ 有 PTX (compute_80)? → JIT 编译成 sm_89 SASS，缓存到 ~/.nv/ComputeCache
+  └─ 什么都没有 → CUDA_ERROR_NO_BINARY_FOR_GPU
+```
+
+注意：cubin **不能向下兼容**（sm_90 的 cubin 不能跑在 sm_80 上），PTX **可以向前兼容**（compute_80 的 PTX 可以 JIT 成 sm_90 的 SASS，只是用不上新架构特性）。
+
+**什么时候会生成 cubin / fatbinary**
+
+| 场景 | cubin | fatbinary |
+|------|-------|-----------|
+| 普通 `nvcc` 编译 | 内部中间产物，不落盘 | 嵌入最终 ELF，不单独落盘 |
+| 显式标志 | `nvcc -cubin` 或 `ptxas` 直接调用 | `nvcc -fatbin` |
+| 保留中间产物 | `nvcc --keep` | `nvcc --keep` |
+| 典型用途 | 反汇编/分析 SASS、自定义加载 | 多架构分发、手动设备代码加载 |
+
+实际开发中大多数人从不直接接触这两种文件——`nvcc` 把整个流程封装好，cubin 和 fatbinary 都作为内部产物被消化掉，最终只看到一个可执行文件或 `.so`。只有做底层分析（性能调优看 SASS）或自定义运行时加载时才会显式操作它们。
 
 ### 1. NVCC
 NVIDIA 的 CUDA 编译器驱动,不是真正的编译器前端。
@@ -914,6 +765,248 @@ nvtxRangePop();                  // 结束标注
 nsys 录制后，timeline 上出现 `forward_pass` 色块，可精确定位每阶段耗时与 GPU 活动的对应关系。PyTorch 的 `torch.cuda.nvtx.range_push` / `range_pop` 是对它的 Python 封装，`torch.profiler` 内部也依赖 NVTX 做层标注。NVTX3 是当前维护版本，header-only，零运行时依赖。
 
 延伸阅读：[NVTX 官方文档](https://nvidia.github.io/NVTX/)。
+
+---
+
+## 三、CUDA Runtime
+
+CUDA Runtime API (`libcudart.so`) 是 CUDA 编程的主要入口，封装了底层 Driver API 的复杂性，提供更简洁的 C++ 接口。几乎所有 CUDA 程序（包括 PyTorch、TensorFlow）都通过 Runtime API 与 GPU 交互。
+
+### 1. Runtime 与 Driver 的关系
+
+```
+应用代码 → libcudart.so (Runtime API) → libcuda.so (Driver API) → nvidia.ko → GPU
+```
+
+| | Runtime API | Driver API |
+|---|------------|-----------|
+| 头文件 | `cuda_runtime.h` | `cuda.h` |
+| 库文件 | `libcudart.so` | `libcuda.so` (驱动自带) |
+| 函数前缀 | `cuda...` (如 `cudaMalloc`) | `cu...` (如 `cuMemAlloc`) |
+| 上下文管理 | 隐式 primary context，自动创建 | 显式 `cuCtxCreate`，手动管理 |
+| 错误处理 | 返回 `cudaError_t`，可用 `cudaGetLastError` | 返回 `CUresult`，需 `cuGetErrorString` |
+| 模块加载 | 编译时 `__global__` 自动链接 | 运行时手动 `cuModuleLoad` |
+| 使用场景 | 常规 CUDA 编程，框架集成 | 多上下文管理，JIT 编译，驱动级优化 |
+
+Runtime 本质上是 Driver API 的**薄封装层** + **自动资源管理**。编译时 nvcc 会把 `.cu` 里的 `__global__` 函数编译成 fatbinary 嵌入可执行文件，Runtime 启动时自动加载，省去手动 `cuModuleLoad` 的繁琐。
+
+### 2. 核心函数分类
+
+#### 设备管理
+
+```cpp
+int deviceCount;
+cudaGetDeviceCount(&deviceCount);        // 枚举 GPU 数量
+cudaSetDevice(0);                        // 设置当前设备
+cudaDeviceProp prop;
+cudaGetDeviceProperties(&prop, 0);       // 查询设备属性(SM 数、显存、算力等)
+```
+
+#### 显存分配与拷贝
+
+```cpp
+float *d_data;
+cudaMalloc(&d_data, size);                           // 分配设备内存
+cudaMemcpy(d_data, h_data, size, cudaMemcpyHostToDevice);  // Host → Device
+cudaMemcpyAsync(d_data, h_data, size, cudaMemcpyHostToDevice, stream);  // 异步拷贝
+cudaFree(d_data);                                    // 释放设备内存
+
+// 托管内存(自动在 CPU/GPU 间迁移)
+float *managed;
+cudaMallocManaged(&managed, size);
+```
+
+#### 驱动层的显存与虚拟地址空间管理
+
+Runtime API 的 `cudaMalloc` 背后，驱动负责分配物理显存、维护 GPU 侧页表、管理 BAR 窗口，并提供统一虚拟寻址(UVA)。
+
+**Driver API 对应操作**：
+
+```cpp
+CUdeviceptr d_ptr;
+cuMemAlloc(&d_ptr, size);           // 分配显存
+cuMemcpyHtoD(d_ptr, h_data, size);  // Host → Device 拷贝
+cuMemFree(d_ptr);                   // 释放显存
+```
+
+驱动在 `cuMemAlloc` 时会：
+1. **分配物理显存**：在 GPU 的 HBM/GDDR 上分配连续或分散的物理页
+2. **维护 GPU 侧页表**：建立虚拟地址到物理地址的映射
+3. **管理 BAR 窗口**：CPU 通过 PCIe BAR（Base Address Register）访问显存的窗口
+4. **提供 UVA（统一虚拟寻址）**：让 CPU 与 GPU 的指针落在同一地址空间，`cudaMemcpy` 可以自动识别指针位置
+
+**托管内存的底层实现**：
+
+`cudaMallocManaged` 分配的托管内存由 `nvidia-uvm.ko`（统一虚拟内存模块）管理。工作机制：
+
+- 初次分配时内存可能在 CPU 或 GPU 侧
+- 访问时若数据不在当前侧，触发 **page fault**
+- UVM 驱动捕获 fault，将页迁移到需要的位置
+- 按需迁移策略：频繁访问的页会固定在最常用的位置
+
+对应 Driver API：`cuMemAllocManaged` / `cuMemPrefetchAsync`（预取到指定设备）。
+
+#### Kernel 启动
+
+```cpp
+// 三重尖括号语法，编译器展开为 cudaLaunchKernel
+myKernel<<<gridDim, blockDim, sharedMemBytes, stream>>>(args...);
+
+// 等价的显式调用(很少手写)
+cudaLaunchKernel((void*)myKernel, gridDim, blockDim, args, sharedMemBytes, stream);
+```
+
+#### Stream 与同步
+
+```cpp
+cudaStream_t stream;
+cudaStreamCreate(&stream);               // 创建流
+kernel<<<grid, block, 0, stream>>>(...); // 提交到流
+cudaStreamSynchronize(stream);           // 等待流完成
+cudaDeviceSynchronize();                 // 等待设备所有工作完成
+cudaStreamDestroy(stream);
+```
+
+#### 驱动层的工作提交与同步
+
+Runtime API 的 stream 操作背后，驱动负责把 kernel launch 与拷贝命令写进命令缓冲区、维护 stream 顺序语义、处理 event 时间戳与跨流依赖。
+
+**关键机制**：
+
+1. **命令缓冲区与 doorbell**：kernel launch 和 memcpy 命令先写入用户态的命令缓冲区，然后"敲 doorbell"通知 GPU 有新工作。这是**快路径**——提交在用户态完成，不陷入内核。
+
+2. **Stream 顺序语义**：同一 stream 内的操作严格按提交顺序执行；不同 stream 可以并发。驱动维护每个 stream 的依赖链与执行状态。
+
+3. **Event 机制**：`cudaEventRecord` 在 stream 中插入一个时间戳标记，GPU 执行到该点时记录时间。`cudaEventSynchronize` 等待 event 完成，`cudaEventElapsedTime` 计算两个 event 间的 GPU 时间。
+
+4. **CUDA Graph**：把整张计算图（多个 kernel + memcpy）一次性提交，减少 launch 开销。驱动在 `cudaGraphLaunch` 时把整张图的命令队列批量下发。
+
+**快慢路径对比**（驱动层视角）：
+
+| 操作类型 | 路径 | 是否陷内核 | 典型耗时 |
+|---------|-----|----------|---------|
+| kernel launch (stream 提交) | 快路径 | 否 | ~1-2 μs |
+| cudaMemcpy (同步拷贝) | 慢路径 | 是 | ~10-50 μs |
+| cudaMalloc (显存分配) | 慢路径 | 是 | ~100-500 μs |
+| cuModuleLoad (模块加载) | 慢路径 | 是 | ~1-10 ms |
+
+**工程启示**：初始化、显存分配、模块加载应在启动阶段一次做完，热循环里只留 kernel launch 和异步拷贝。
+
+#### Event 计时
+
+```cpp
+cudaEvent_t start, stop;
+cudaEventCreate(&start);
+cudaEventCreate(&stop);
+
+cudaEventRecord(start, stream);
+kernel<<<...>>>(...);
+cudaEventRecord(stop, stream);
+cudaEventSynchronize(stop);
+
+float ms;
+cudaEventElapsedTime(&ms, start, stop);  // 获取 kernel 耗时(毫秒)
+```
+
+#### 错误处理
+
+```cpp
+cudaError_t err = cudaMalloc(&ptr, size);
+if (err != cudaSuccess) {
+    printf("CUDA error: %s\n", cudaGetErrorString(err));
+}
+
+// 获取上次异步操作的错误
+cudaError_t last = cudaGetLastError();
+```
+
+### 3. Runtime 的两种链接模式
+
+| | 静态链接 | 动态链接 |
+|---|---------|---------|
+| 库文件 | `libcudart_static.a` | `libcudart.so` |
+| 编译选项 | `-lcudart_static -ldl -lrt -lpthread` | `-lcudart` (默认) |
+| 可执行文件大小 | 大(~2MB) | 小(~200KB) |
+| 部署依赖 | 无需 `libcudart.so` | 需要 Toolkit 或容器挂载 |
+| 适用场景 | 独立部署，避免版本冲突 | 常规开发，容器化部署 |
+
+PyTorch 等框架默认动态链接，依赖宿主机或容器的 `libcudart.so`。静态链接适合嵌入式或不想依赖 Toolkit 安装的场景。
+
+### 4. 版本兼容性
+
+Runtime 与驱动遵循**向后兼容**规则:
+
+- **新驱动 + 老 Runtime**: 总是可以。如驱动 535.x 可以跑 Runtime 11.8 编译的程序。
+- **老驱动 + 新 Runtime**: 不行。Runtime 12.0 需要驱动 ≥525，否则 `cudaGetDeviceCount` 返回错误。
+
+容器部署时常见错误 `CUDA driver version is insufficient for CUDA runtime version` 就是后者导致的。解决方案:
+
+1. 升级宿主机驱动(推荐)
+2. 降级容器内 Runtime 版本(修改 base image)
+3. 使用 NVIDIA Container Toolkit 自动挂载兼容的 Runtime
+
+### 5. Primary Context 机制
+
+Runtime API 的**核心简化**在于自动管理 primary context:
+
+- 首次调用 `cudaSetDevice(0)` 或任何需要设备的 API 时，Runtime 自动在该设备上创建一个 context。
+- 进程内所有 Runtime API 调用共享这个 context，无需手动 `cuCtxCreate` / `cuCtxDestroy`。
+- 进程退出或调用 `cudaDeviceReset()` 时自动销毁。
+
+这解释了为什么简单的 CUDA 程序不需要写任何上下文管理代码——Runtime 已经帮你做了。但多进程共享 GPU、或需要多个独立上下文时，就必须用 Driver API 显式管理。
+
+#### 驱动层的设备与上下文管理
+
+在 Driver API 层，上下文管理是完全显式的。Context 是**一切资源的归属单位**：一个进程在一块卡上拥有独立的虚拟地址空间、通道与资源句柄，两个进程的设备指针互不相干。
+
+**Driver API 显式管理流程**：
+
+```cpp
+CUdevice device;
+CUcontext ctx;
+
+cuInit(0);                          // 初始化 Driver API
+cuDeviceGet(&device, 0);            // 获取设备句柄
+cuCtxCreate(&ctx, 0, device);       // 创建上下文
+// ... 使用 GPU ...
+cuCtxDestroy(ctx);                  // 销毁上下文
+```
+
+驱动在 `cuCtxCreate` 时会：
+1. 枚举 GPU 并加载 GSP 固件（GPU System Processor）
+2. 建立该进程在该 GPU 上的独立虚拟地址空间
+3. 分配通道（channel）与资源句柄
+4. 初始化页表，使设备指针对该进程有效
+
+Runtime 的 primary context 本质上就是驱动替你隐式调用了 `cuCtxCreate`，并在进程生命周期内复用它。对比：
+
+| | Runtime Primary Context | Driver Explicit Context |
+|---|------------------------|------------------------|
+| 创建 | 自动，首次 API 调用时 | 手动 `cuCtxCreate` |
+| 生命周期 | 进程级，自动管理 | 手动 `cuCtxDestroy` |
+| 多上下文 | 不支持（单进程单设备只有一个） | 支持，可创建多个独立上下文 |
+| 适用场景 | 常规 CUDA 编程 | 多上下文隔离、MPS 服务、JIT 编译器 |
+
+### 6. Runtime 与框架的集成
+
+**PyTorch** 通过 `torch/csrc/cuda/Module.cpp` 调用 Runtime API:
+
+```python
+import torch
+torch.cuda.is_available()       # 内部调用 cudaGetDeviceCount
+x = torch.randn(100, device='cuda')  # 内部调用 cudaMalloc
+```
+
+**TensorFlow** 类似，通过 `tensorflow/core/common_runtime/gpu/` 封装。
+
+**CuPy** 是 NumPy 的 GPU 版，直接暴露 Runtime API:
+
+```python
+import cupy as cp
+arr = cp.zeros(100)             # 对应 cudaMalloc + cudaMemset
+```
+
+这些框架都在底层自动管理 stream、event 与同步，用户很少需要直接写 Runtime API，但理解它的运作机制有助于调优与排错。
 
 ---
 
@@ -2546,6 +2639,41 @@ Python 函数经 LLVM NVVM IR → PTX 这条路编译，第一次调用时触发
 - **首次延迟**：第一次执行该 kernel 时需要等编译完成，对延迟敏感的场景（推理服务）要做 warmup。
 - **缓存管理**：缓存占磁盘，换驱动版本后缓存失效需要重建。
 - **调试难度**：出错时调用栈里多了一层编译器，报错信息有时指向 PTX 而非原始代码。
+
+#### 驱动层的代码加载与 JIT 实现
+
+Runtime API 的 `cudaLaunchKernel` 背后，驱动层负责把 cubin/fatbin 载入 GPU、解析符号、返回函数句柄。当二进制里没有当前架构的 SASS 时，驱动会用其中的 PTX 现场编译——这正是上面讲的 JIT 的底层实现机制。
+
+**加载流程**（Driver API 视角）：
+
+```cpp
+CUmodule module;
+cuModuleLoad(&module, "kernel.cubin");        // 加载 cubin 或 fatbin
+CUfunction kernel;
+cuModuleGetFunction(&kernel, module, "myKernel");  // 获取函数句柄
+```
+
+驱动在 `cuModuleLoad` 时会：
+1. 解析 fatbin 容器，查找匹配当前 GPU 架构的 SASS 二进制
+2. 若找到匹配的 cubin，直接加载到 GPU 代码段
+3. 若没有匹配的 SASS 但有 PTX，调用 `libnvidia-ptxjitcompiler.so` 即时编译
+4. 编译结果缓存到 `~/.nv/ComputeCache/<hash>/`，下次启动直接复用
+
+这解释了两个常见现象：
+- **首次运行慢**：某些程序第一次运行特别慢，就是因为在做 PTX → SASS 编译并建缓存。
+- **换驱动后又变慢**：驱动版本变化导致缓存失效，需要重新编译。
+
+**缓存路径示例**：
+
+```bash
+~/.nv/ComputeCache/
+├── 3a2f1b8c/   # 某个 kernel 的编译缓存
+│   └── compute_90.bin  # H100 (sm_90) 的 SASS
+└── 7d4e9a1f/
+    └── compute_80.bin  # A100 (sm_80) 的 SASS
+```
+
+清空缓存会让所有 JIT 编译重新触发：`rm -rf ~/.nv/ComputeCache`。
 
 ### 各芯片算力数据对比
 
