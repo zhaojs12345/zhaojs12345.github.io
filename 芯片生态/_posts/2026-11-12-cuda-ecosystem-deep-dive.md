@@ -258,18 +258,18 @@ Runtime API 没有任何绕过 Driver API 的特权通道,**它能做的事 Driv
 
 ```ptx
 .visible .entry _Z3addPf(
-        .param .u64 _Z3addPf_param_0
+    .param .u64 _Z3addPf_param_0
 )
 {
-        .reg .f32       %f<3>;
-        .reg .b64       %rd<3>;
+    .reg .f32       %f<3>;
+    .reg .b64       %rd<3>;
 
-        ld.param.u64    %rd1, [_Z3addPf_param_0];
-        cvta.to.global.u64      %rd2, %rd1;
-        ld.global.f32   %f1, [%rd2];
-        add.f32         %f2, %f1, 0f3F800000;
-        st.global.f32   [%rd2], %f2;
-        ret;
+    ld.param.u64    %rd1, [_Z3addPf_param_0];
+    cvta.to.global.u64      %rd2, %rd1;
+    ld.global.f32   %f1, [%rd2];
+    add.f32         %f2, %f1, 0f3F800000;
+    st.global.f32   [%rd2], %f2;
+    ret;
 }
 ```
 
@@ -279,13 +279,12 @@ Runtime API 没有任何绕过 Driver API 的特权通道,**它能做的事 Driv
 nvcc -ptx kernel.cu -o kernel.ptx
 ```
 
-一眼区分 PTX 与 SASS 的办法是看寄存器:PTX 里的 `%f1`、`%rd2` 是**虚拟寄存器,数量无限**,`.reg .f32 %f<3>` 只是声明这段代码要用几个;真实硬件每线程最多 255 个寄存器,**寄存器分配是 `ptxas` 在 PTX → SASS 这一步才做的**。所以单看 PTX 判断不了 occupancy,得用 `ptxas -v` 或直接看 SASS。
-
 延伸阅读:NVIDIA 官方博客 [Understanding PTX, the Assembly Language of CUDA GPU Computing](https://developer.nvidia.cn/blog/understanding-ptx-the-assembly-language-of-cuda-gpu-computing/)。
 
 ### 4. SASS(Shader Assembly)
 
 SASS 是 GPU 真正执行的原生机器码,由 `ptxas` 从 PTX 编译而来,与具体架构绑定(`sm_80`、`sm_90` 等)。如果说 PTX 是 CUDA 的"汇编语言",那 SASS 才是这颗芯片的汇编语言——PTX 还要再翻译一次,SASS 直接送进 SM 执行。
+（实际上一般用户很难接触到SASS，因此个人理解仅需要了解到他的定位即可）
 
 - `cuobjdump --dump-sass` 可反汇编查看
 - 调优极致性能时需阅读 SASS 确认 stall / bank conflict
@@ -379,6 +378,87 @@ print(add.inspect_asm())    # 生成的 PTX
 **和 PTX 的分工**:NVVM IR 仍是编译器世界的通用表示,带类型系统、SSA、可做各种 LLVM 优化 pass;PTX 已经是面向 GPU 执行模型的虚拟汇编。所以优化主要发生在 NVVM 这一层,PTX 之后只剩寄存器分配和指令调度。
 
 延伸阅读:NVIDIA 官方文档 [NVVM IR Specification](https://docs.nvidia.com/cuda/nvvm-ir-spec/)。
+
+### 6. 整体编译流程
+
+#### cubin
+
+cubin（CUDA Binary）是针对**单一具体架构**的 device 机器码，本质上是 ELF 格式，里面是 SASS 指令。
+
+特点：
+- **架构绑定**：sm_80 的 cubin 只能在 Ampere 上跑，拿到 Hopper 上直接报错
+- **不可移植**：SASS 指令集随架构变化，没有向后兼容承诺
+- **加载即执行**：驱动拿到 cubin 不需要再编译，直接加载，启动延迟最低
+
+#### fatbinary
+
+fatbinary 是把**多份 cubin + 可选的 PTX** 打包在一起的容器，格式私有。
+
+```
+fatbinary 内部结构：
+├── cubin  sm_80  (Ampere SASS)
+├── cubin  sm_90  (Hopper SASS)
+└── PTX    compute_80  (兜底，供未来架构 JIT)
+```
+
+NVCC 内部用 `fatbinary` 工具合并这些产物，最终把 fatbinary 以数据段（`.nv_fatbin`）形式嵌入 host 的 ELF 可执行文件。
+
+#### 运行时选择逻辑
+
+CUDA Driver 在 `cuModuleLoad` 时扫描 fatbinary，选择逻辑：
+
+```
+当前 GPU 是 sm_89?
+  ├─ fatbinary 里有 sm_89 cubin? → 直接用
+  ├─ 有 PTX (compute_80)? → JIT 编译成 sm_89 SASS，缓存到 ~/.nv/ComputeCache
+  └─ 什么都没有 → CUDA_ERROR_NO_BINARY_FOR_GPU
+```
+
+注意：cubin **不能向下兼容**（sm_90 的 cubin 不能跑在 sm_80 上），PTX **可以向前兼容**（compute_80 的 PTX 可以 JIT 成 sm_90 的 SASS，只是用不上新架构特性）。
+
+#### 什么时候会生成 cubin / fatbinary
+
+| 场景 | cubin | fatbinary |
+|------|-------|-----------|
+| 普通 `nvcc` 编译 | 内部中间产物，不落盘 | 嵌入最终 ELF，不单独落盘 |
+| 显式标志 | `nvcc -cubin` 或 `ptxas` 直接调用 | `nvcc -fatbin` |
+| 保留中间产物 | `nvcc --keep` | `nvcc --keep` |
+| 典型用途 | 反汇编/分析 SASS、自定义加载 | 多架构分发、手动设备代码加载 |
+
+实际开发中大多数人从不直接接触这两种文件——`nvcc` 把整个流程封装好，cubin 和 fatbinary 都作为内部产物被消化掉，最终只看到一个可执行文件或 `.so`。只有做底层分析（性能调优看 SASS）或自定义运行时加载时才会显式操作它们。
+
+#### NVCC 与 ptxas 的区别
+
+两者经常一起出现，但分工完全不同：
+
+**NVCC 是编译器驱动（Compiler Driver）**，不编译任何代码，只是按顺序调度一组工具：
+
+```
+.cu
+ └─ nvcc
+      ├─ host 代码  → g++/clang  → x86 object
+      └─ device 代码
+           ├─ cicc   → NVVM IR → PTX
+           ├─ ptxas  → PTX → cubin (SASS)
+           ├─ fatbinary → 打包多架构产物
+           └─ 链接合并 → 最终 ELF
+```
+
+用 `nvcc --dryrun` 可以把它内部调用的每一条命令原样打印出来，你会发现 nvcc 自己一行代码都没编译。
+
+**ptxas 是真正的汇编器**，职责单一：把 PTX 文本翻译成特定架构的 SASS 机器码（cubin）。寄存器分配、指令调度、寄存器溢出检测都发生在这一步。
+
+| | NVCC | ptxas |
+|---|---|---|
+| 本质 | 编译器驱动，调度工具链 | PTX 汇编器，真正做编译 |
+| 输入 | `.cu` 源文件 | `.ptx` 文件 |
+| 输出 | 可执行文件 / `.so` / `.o` | `.cubin`（单架构 SASS）|
+| 能否独立使用 | 是，日常编译入口 | 是，PTX 分析/调优时单独调用 |
+| 寄存器分配 | 不做，转交 ptxas | 在此发生 |
+| 多架构支持 | 是（`-gencode` 多次调用 ptxas）| 否，每次只针对一个架构 |
+| 典型使用场景 | 日常构建 | `--verbose` 查寄存器用量、优化 spill |
+
+一句话：**nvcc 是外壳，ptxas 是内核**。日常用 nvcc 编译，只有在需要精细控制 PTX → SASS 这一步时（比如限制寄存器数、分析 spill）才直接调用 ptxas 或通过 `nvcc --ptxas-options=-v` 把参数透传给它。
 
 ---
 
