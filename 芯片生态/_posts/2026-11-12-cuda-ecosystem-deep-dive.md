@@ -77,7 +77,7 @@ CUDA 生态
 
 ### 1. 驱动
 
-驱动是整个 CUDA 生态里**唯一直接操作硬件**的软件。无论上层走 PyTorch、cuBLAS 还是 Runtime API,最终都收敛到 `libcuda.so` → 内核模块 → GPU硬件 这一条路。可以理解成驱动是连通软硬件之间的桥梁。
+驱动是整个 CUDA 生态里**唯一直接操作硬件**的软件。无论上层走Runtime API 还是 PyTorch等,最终都收敛到 `libcuda.so` → 内核模块 → GPU硬件 这一条路。可以理解成驱动是连通软硬件之间的桥梁。
 ps:对于硬件设备来说,操作系统下发的所有指令最终都要落到对设备寄存器的读写上。即使是有些免驱的设备,这条路径同样要经过内核里的驱动,只是不需要单独安装了，这种情况下，驱动要么已随内核一起发行,要么由一类设备共用的通用驱动承担。
 
 #### 用户态与内核态
@@ -91,6 +91,8 @@ ps:对于硬件设备来说,操作系统下发的所有指令最终都要落到�
 | 可见内存 | 只有本进程的虚拟地址空间 | 任意物理内存 |
 | 崩溃后果 | 段错误,只死本进程 | kernel oops / panic,整机挂掉 |
 | 如何进入 | 系统调用、`ioctl`、`mmap` 陷入内核 | — |
+
+ps:有一本很厚的书《Linux内核》就讲了很多关于用户态和内核态的内容，如果感兴趣可以了解一下。
 
 #### 驱动组成
 
@@ -121,63 +123,26 @@ ps:对于硬件设备来说,操作系统下发的所有指令最终都要落到�
 用户态 libcuda.so  →  内核态 nvidia.ko  →  GPU 上的 GSP 固件  →  硬件
 ```
 
-#### 驱动的核心功能
-
-**调度、隔离与错误处理。** 通道到各引擎(Compute / Copy / NVDEC)的分派、进程间的时间片轮转与抢占、MPS 与 MIG 的隔离,以及 ECC、XID 上报、显存页退役,和不可纠正错误之后的 context 作废语义。
-
-**监控。** NVML 提供温度、功耗、时钟、利用率与进程清单,`nvidia-smi` 的全部数据来自这里。
-
-**多卡互联。** P2P 建链与地址互映射、GPUDirect RDMA 的显存注册、与 Fabric Manager 协同配置 NVSwitch,详见后文"十、多 GPU / 多节点并行"章节。
-
-驱动的其他核心职能(上下文管理、显存分配、代码加载、工作提交)在后续章节展开:编译工具链讲代码加载与 JIT,Runtime 讲 API 封装与执行模型。
-
 #### nvidia-smi
 
-最底层的接口,直接与 GPU 驱动交互。
-- 获取到芯片基本信息，如内存，功率，温度等等
-- PCIe 实时吞吐:TX/RX 带宽(nvidia-smi dmon)
-- NVLink / NVSwitch （nvidia-smi nvlink -s）;H800 8 卡机经 NVSwitch 全互联,由 Fabric Manager 管理
-- MIG(Multi-Instance GPU)把一张卡硬件分区成多个隔离实例(SM/L2/显存/带宽物理隔离)；nvidia-smi mig -lgip
-- ECC（Error-Correcting Code）：纠错码。显存(以及片上 SRAM)在高温、高负载等因素下,偶尔会有某个 bit 莫名翻转(0→1 或 1→0),叫"软错误/位翻转"，分为两类：    
-          0、用法nvidia-smi -q -d ECC(看可纠正/不可纠正错误计数);nvidia-smi --query-gpu=ecc.errors.uncorrected.aggregate.total --format=csv      
-          1、Correctable(可纠正):自动修好了,任务照跑,但计数一直涨说明这张卡显存开始不稳,要留意。     
-          2、Uncorrectable(不可纠正):纠不了,通常直接让任务崩/报错,甚至 Xid error。（可能是硬件问题）
-- 虚拟化：核心目的:让一张(或多张)物理 GPU 被多个虚拟机/多个租户/多个任务共享或隔离使用。NVIDIA 有四条路线,从"整卡给一个"到"一卡切多份",按隔离强弱和场景:    
-1. Passthrough(直通)—— 最简单
+nvidia-smi（NVIDIA System Management Interface）是 NVIDIA 提供的命令行监控工具，用于查询 GPU 状态和管理 GPU 设备。
+                                                                                          
+  核心功能：
+  - 实时监控：显示 GPU 利用率、显存占用、温度、功耗、风扇转速
+  - 进程管理：显示哪些进程在使用 GPU，各占用多少显存
+  - 拓扑查询：PCIe 带宽、NVLink 状态、NUMA 亲和性
+  - 高级特性：MIG（多实例 GPU）配置、ECC 错误统计、虚拟化管理、时钟频率/功耗限制 
+  
+  底层实现：
+  - nvidia-smi 调用 libnvidia-ml.so（NVML）库
+  - NVML 通过 ioctl 与内核驱动通信，读取设备寄存器和驱动状态
+  - 不会干扰正在运行的 CUDA 程序
 
-整张物理 GPU 通过 VFIO 直接"穿透"给一个 VM,VM 里装正常驱动,就像物理机独占。
-- 场景:一个 VM 要整卡算力,不共享。
-- 不要 License,配置简单。
-
-2. vGPU(软件切分)—— 需要 License
-
-在 hypervisor(KVM/ESXi 等)装 vGPU 宿主驱动,把一张卡按 profile(如 A100-10C,数字是显存 GB)时间片轮转分给多个 VM。
-- 场景:云桌面(VDI)、多租户共享一张卡做轻量推理。
-- 要付费 License,VM 里的 guest 驱动要连 License Server。
-
-3. SR-IOV(硬件级直通切分)
-
-PCIe 硬件特性,把一张物理卡(PF)在硬件上拆成多个 VF(虚拟功能),每个 VF 直通给一个 VM。是 vGPU 和 MIG-backed vGPU 的底层硬件基础(Ampere 及以后数据中心卡)。
-
-4. MIG-backed vGPU
-
-MIG 硬件分区 + vGPU 虚拟化结合,每个 vGPU 绑一个 MIG 实例 → 既虚拟化又硬件隔离。
-
-- MIG：MIG = Multi-Instance GPU,多实例 GPU。把一张物理卡在硬件上切成多个互相隔离的"小 GPU",每个实例有自己独享的 SM(计算单元)、L2 缓存、显存、显存带宽——物理隔离,互不干扰。
-
-和"用 CUDA_VISIBLE_DEVICES 让多个进程共用一张卡"的本质区别:
-- 共用一张卡:进程互相抢 SM 和带宽,一个跑飞会拖慢别的,性能不确定。
-- MIG:每个实例是硬切分的,A 实例的任务完全影响不到 B 实例,性能确定、故障隔离。
-
-H800(Hopper)支持 MIG,一张卡最多切 7 份。profile 用 "计算单元数 g + 显存 GB" 表示,比如:
-- 1g.10gb(1/7 算力 + 10GB)
-- 2g.20gb、3g.40gb、7g.80gb(整卡)
-
-常用命令:
-nvidia-smi -mig 1                 # 开启 MIG 模式(需重置 GPU)
-nvidia-smi mig -lgip              # 列出可用的 GPU 实例 profile
-nvidia-smi mig -cgi 1g.10gb -C    # 创建一个 1g.10gb 实例
-nvidia-smi                        # MIG 开启后,每个实例显示成独立"设备"
+  典型用法：
+  nvidia-smi              # 显示所有 GPU 概览
+  nvidia-smi -l 1         # 每秒刷新
+  nvidia-smi topo -m      # 显示拓扑矩阵
+  nvidia-smi -q           # 详细查询
 
 ### 2. 编程模型核心概念
 
